@@ -11,7 +11,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.util.Base64
 import androidx.core.content.FileProvider
-import androidx.exifinterface.interfaces.ExifInterface
+import androidx.exifinterface.media.ExifInterface
 import tech.sahfee.android.crypto.JpegProofExtractor
 import tech.sahfee.android.crypto.PerceptualHash
 import java.io.ByteArrayInputStream
