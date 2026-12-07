@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Sahfee</string>
+    <string name="share_check_label">Check with Sahfee</string>
+    <string name="share_protect_label">Protect with Sahfee</string>
+</resources>

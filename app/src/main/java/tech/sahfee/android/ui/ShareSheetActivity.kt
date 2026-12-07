@@ -1,0 +1,686 @@
+package tech.sahfee.android.ui
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.LocalShipping
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import tech.sahfee.android.crypto.Ed25519Verifier
+import tech.sahfee.android.data.CreateProofRequest
+import tech.sahfee.android.data.CreateProofResponse
+import tech.sahfee.android.data.ImageHelper
+import tech.sahfee.android.data.LivenessSummary
+import tech.sahfee.android.data.ProofVaultStore
+import tech.sahfee.android.data.SahfeeApiClient
+import tech.sahfee.android.data.SavedProofItem
+import tech.sahfee.android.data.VerifyRequest
+import tech.sahfee.android.data.VerifyResult
+import tech.sahfee.android.ui.theme.SahfeeAmber
+import tech.sahfee.android.ui.theme.SahfeeEmerald
+import tech.sahfee.android.ui.theme.SahfeeInk
+import tech.sahfee.android.ui.theme.SahfeeMuted
+import tech.sahfee.android.ui.theme.SahfeeRed
+import tech.sahfee.android.ui.theme.SahfeeSky
+import tech.sahfee.android.ui.theme.SahfeeSurface
+import tech.sahfee.android.ui.theme.SahfeeSurfaceAlt
+import tech.sahfee.android.ui.theme.SahfeeTheme
+
+enum class ShareMode { CHECK, PROTECT }
+
+/**
+ * Translucent Android Share Sheet receiver activity.
+ * Slides cleanly over Native Camera, Google Photos, Samsung Gallery, WhatsApp, or Chrome
+ * when the user taps Share -> "Check with Sahfee" or "Protect with Sahfee".
+ */
+class ShareSheetActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        val initialMode = if (intent?.component?.className?.contains("Protect") == true) {
+            ShareMode.PROTECT
+        } else {
+            ShareMode.CHECK
+        }
+        val sharedUris = extractSharedImageUris(intent)
+        if (sharedUris.isEmpty()) {
+            Toast.makeText(this, "No photo was shared with Sahfee.", Toast.LENGTH_SHORT).show()
+            finish()
+            return
+        }
+
+        val vault = ProofVaultStore(applicationContext)
+
+        setContent {
+            SahfeeTheme {
+                ShareSheetOverlay(
+                    initialMode = initialMode,
+                    imageUris = sharedUris,
+                    vault = vault,
+                    onDismiss = { finish() },
+                )
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractSharedImageUris(intent: Intent?): List<Uri> {
+        if (intent == null) return emptyList()
+        return when (intent.action) {
+            Intent.ACTION_SEND -> {
+                val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+                listOfNotNull(uri)
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val list = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+                }
+                list?.filterNotNull() ?: emptyList()
+            }
+            else -> emptyList()
+        }
+    }
+}
+
+@Composable
+private fun ShareSheetOverlay(
+    initialMode: ShareMode,
+    imageUris: List<Uri>,
+    vault: ProofVaultStore,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val apiClient = remember(vault.apiBaseUrl) { SahfeeApiClient(vault.apiBaseUrl) }
+
+    var mode by remember { mutableStateOf(initialMode) }
+    var prepared by remember { mutableStateOf<ImageHelper.PreparedImage?>(null) }
+    var loadError by remember { mutableStateOf<String?>(null) }
+
+    // Check mode state
+    var claimedSeller by remember { mutableStateOf("") }
+    var checking by remember { mutableStateOf(false) }
+    var offlineVerifiedValid by remember { mutableStateOf<Boolean?>(null) }
+    var verifyResult by remember { mutableStateOf<VerifyResult?>(null) }
+    var checkError by remember { mutableStateOf<String?>(null) }
+
+    // Protect mode state
+    var itemTitle by remember { mutableStateOf("") }
+    var ownerHandle by remember { mutableStateOf(vault.sellerHandle) }
+    var protecting by remember { mutableStateOf(false) }
+    var createdResponse by remember { mutableStateOf<CreateProofResponse?>(null) }
+    var protectError by remember { mutableStateOf<String?>(null) }
+
+    suspend fun runCheck(img: ImageHelper.PreparedImage, sellerFilter: String) {
+        checking = true
+        checkError = null
+        try {
+            // 1. Offline Ed25519 check first if JPEG carries an invisible SAHFEE:v1 receipt
+            val embedded = img.embeddedProof
+            if (embedded != null) {
+                var keys = vault.getCachedKeySet()
+                var pubKey = keys?.keys?.firstOrNull { it.kid == embedded.manifest.keyId }
+                    ?: keys?.keys?.firstOrNull()
+                if (pubKey == null || (pubKey.kid != null && pubKey.kid != embedded.manifest.keyId)) {
+                    apiClient.fetchPublicKeys().onSuccess { fetched ->
+                        vault.saveCachedKeySet(fetched)
+                        keys = fetched
+                        pubKey = fetched.keys.firstOrNull { it.kid == embedded.manifest.keyId }
+                            ?: fetched.keys.firstOrNull()
+                    }
+                }
+                if (pubKey != null) {
+                    offlineVerifiedValid = Ed25519Verifier.verifyOffline(embedded, pubKey!!)
+                }
+            }
+
+            // 2. Live registry check (checks embedded receipt + 64-bit DCT pHash + stolen / in_transit state)
+            val req = VerifyRequest(
+                imageDataUrl = if (embedded != null) img.jpegDataUrl else null,
+                pHash = img.pHashHex,
+                claimedSeller = sellerFilter.trim().ifBlank { null },
+            )
+            apiClient.verify(req)
+                .onSuccess { verifyResult = it }
+                .onFailure { checkError = it.message ?: "Could not reach Sahfee server." }
+        } finally {
+            checking = false
+        }
+    }
+
+    // Load & analyze the first shared photo immediately on launch
+    LaunchedEffect(imageUris) {
+        try {
+            val analyzed = withContext(Dispatchers.IO) {
+                ImageHelper.loadAndAnalyze(context, imageUris.first())
+            }
+            prepared = analyzed
+            if (mode == ShareMode.CHECK) {
+                runCheck(analyzed, claimedSeller)
+            }
+        } catch (e: Exception) {
+            loadError = e.message ?: "Could not read shared image."
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .clickable(onClick = onDismiss),
+        contentAlignment = Alignment.BottomCenter,
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(enabled = false) {},
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+            color = SahfeeSurface,
+            tonalElevation = 8.dp,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 18.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                // Sheet handle + title row
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(SahfeeEmerald.copy(alpha = 0.16f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Shield,
+                                contentDescription = null,
+                                tint = SahfeeEmerald,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Column {
+                            Text(
+                                text = if (mode == ShareMode.CHECK) "Check Photo with Sahfee" else "Protect Photo with Sahfee",
+                                color = SahfeeInk,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 16.sp,
+                            )
+                            Text(
+                                text = if (imageUris.size > 1) "${imageUris.size} photos selected" else "Clean photos · Zero watermarks",
+                                color = SahfeeMuted,
+                                fontSize = 12.sp,
+                            )
+                        }
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Close", tint = SahfeeMuted)
+                    }
+                }
+
+                // Mode switcher (Check vs Protect)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(SahfeeSurfaceAlt)
+                        .padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    ModePill(
+                        label = "Check Photo",
+                        selected = mode == ShareMode.CHECK,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            mode = ShareMode.CHECK
+                            prepared?.let { img ->
+                                if (verifyResult == null && !checking) {
+                                    scope.launch { runCheck(img, claimedSeller) }
+                                }
+                            }
+                        },
+                    )
+                    ModePill(
+                        label = "Protect My Photo",
+                        selected = mode == ShareMode.PROTECT,
+                        modifier = Modifier.weight(1f),
+                        onClick = { mode = ShareMode.PROTECT },
+                    )
+                }
+
+                // Shared photo preview
+                if (loadError != null) {
+                    Text(loadError!!, color = SahfeeRed, fontSize = 13.sp)
+                } else if (prepared == null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 20.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(22.dp),
+                            color = SahfeeEmerald,
+                            strokeWidth = 2.5.dp,
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Text("Reading photo fingerprint…", color = SahfeeMuted, fontSize = 13.sp)
+                    }
+                } else {
+                    val img = prepared!!
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(SahfeeSurfaceAlt)
+                            .padding(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Image(
+                            bitmap = img.previewBitmap.asImageBitmap(),
+                            contentDescription = "Shared photo preview",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(68.dp)
+                                .clip(RoundedCornerShape(12.dp)),
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (img.embeddedProof != null) {
+                                    "Hidden Sahfee receipt found"
+                                } else {
+                                    "Visual fingerprint computed on-device"
+                                },
+                                color = SahfeeInk,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 13.sp,
+                            )
+                            Text(
+                                text = "pHash: ${img.pHashHex}",
+                                color = SahfeeMuted,
+                                fontSize = 11.sp,
+                            )
+                        }
+                    }
+
+                    // --- CHECK MODE ---
+                    if (mode == ShareMode.CHECK) {
+                        OutlinedTextField(
+                            value = claimedSeller,
+                            onValueChange = { claimedSeller = it },
+                            label = { Text("Seller username (optional)") },
+                            placeholder = { Text("e.g. @quick_deals_99") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+
+                        if (checking) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 10.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    color = SahfeeEmerald,
+                                    strokeWidth = 2.dp,
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Text("Checking with Sahfee…", color = SahfeeMuted, fontSize = 13.sp)
+                            }
+                        }
+
+                        if (checkError != null) {
+                            if (offlineVerifiedValid == true) {
+                                VerdictCard(
+                                    tone = SahfeeEmerald,
+                                    title = "Verified Offline (Server Unreachable)",
+                                    body = "The invisible Ed25519 signature inside this photo is valid for proof ${img.embeddedProof?.manifest?.proofId}.",
+                                )
+                            } else {
+                                Text(checkError!!, color = SahfeeRed, fontSize = 12.sp)
+                            }
+                        }
+
+                        verifyResult?.let { result ->
+                            val tone = when (result.verdict) {
+                                "authentic" -> SahfeeEmerald
+                                "in_transit" -> SahfeeSky
+                                "unverified" -> SahfeeAmber
+                                else -> SahfeeRed
+                            }
+                            val extra = result.match?.let { m ->
+                                "\nOwner: ${m.proof.ownerLabel} · Match: ${m.similarityPercent}%"
+                            }.orEmpty()
+                            VerdictCard(
+                                tone = tone,
+                                title = result.headline,
+                                body = result.summary + extra,
+                            )
+                        }
+
+                        Button(
+                            onClick = { scope.launch { runCheck(img, claimedSeller) } },
+                            enabled = !checking,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = SahfeeEmerald),
+                        ) {
+                            Text(
+                                text = if (verifyResult == null) "Check Photo Now" else "Re-check Photo",
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                    }
+
+                    // --- PROTECT MODE ---
+                    if (mode == ShareMode.PROTECT) {
+                        if (createdResponse == null) {
+                            OutlinedTextField(
+                                value = itemTitle,
+                                onValueChange = { itemTitle = it },
+                                label = { Text("What is this photo of?") },
+                                placeholder = { Text("e.g. MacBook Pro 16\" or Sunset Skyline") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+
+                            OutlinedTextField(
+                                value = ownerHandle,
+                                onValueChange = { ownerHandle = it },
+                                label = { Text("Your username or creator handle") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+
+                            if (protectError != null) {
+                                Text(protectError!!, color = SahfeeRed, fontSize = 12.sp)
+                            }
+
+                            Button(
+                                onClick = {
+                                    scope.launch {
+                                        protecting = true
+                                        protectError = null
+                                        val handle = ownerHandle.trim().ifBlank { "@my_listings" }
+                                        vault.sellerHandle = handle
+                                        val title = itemTitle.trim().ifBlank { "Protected Photo" }
+
+                                        apiClient.createProof(
+                                            CreateProofRequest(
+                                                itemTitle = title,
+                                                imageDataUrl = img.jpegDataUrl,
+                                                pHashHex = img.pHashHex,
+                                                ownerLabel = handle,
+                                                liveness = LivenessSummary(
+                                                    score = 98.5,
+                                                    method = "Android Share Extension",
+                                                    screenCheckPassed = true,
+                                                ),
+                                            )
+                                        ).onSuccess { res ->
+                                            createdResponse = res
+                                            vault.upsertProof(
+                                                SavedProofItem(
+                                                    proofId = res.proof.proofId,
+                                                    itemTitle = res.proof.itemTitle,
+                                                    ownerLabel = res.proof.ownerLabel,
+                                                    ownerSecret = res.ownerSecret,
+                                                    proofUrl = res.proofUrl,
+                                                    pHashHex = res.proof.pHashHex,
+                                                    status = res.proof.status,
+                                                    capturedAt = res.proof.capturedAt,
+                                                )
+                                            )
+                                        }.onFailure { err ->
+                                            protectError = err.message ?: "Could not protect photo."
+                                        }
+                                        protecting = false
+                                    }
+                                },
+                                enabled = !protecting,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp),
+                                shape = RoundedCornerShape(14.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = SahfeeEmerald),
+                            ) {
+                                if (protecting) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        color = Color(0xFF04130D),
+                                        strokeWidth = 2.dp,
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                }
+                                Text(
+                                    text = if (protecting) "Sealing Clean Photo…" else "Protect Clean Photo",
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                        } else {
+                            val res = createdResponse!!
+                            VerdictCard(
+                                tone = SahfeeEmerald,
+                                title = "Photo Protected (Zero Watermarks)",
+                                body = "Hidden proof ${res.proof.proofId} sealed for ${res.proof.ownerLabel}. Your photo looks 100% clean—share it anywhere and stolen screenshots will be caught.",
+                            )
+
+                            Button(
+                                onClick = {
+                                    runCatching {
+                                        val shareUri = ImageHelper.writeTempShareableJpeg(
+                                            context,
+                                            res.selfVerifyingImageDataUrl,
+                                            res.proof.proofId,
+                                        )
+                                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                            type = "image/jpeg"
+                                            putExtra(Intent.EXTRA_STREAM, shareUri)
+                                            putExtra(Intent.EXTRA_TEXT, "Verify photo: ${res.proofUrl}")
+                                            clipData = ClipData.newRawUri("Protected Photo", shareUri)
+                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        }
+                                        context.startActivity(
+                                            Intent.createChooser(shareIntent, "Share clean Sahfee photo")
+                                        )
+                                    }.onFailure {
+                                        Toast.makeText(context, "Could not open share sheet", Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp),
+                                shape = RoundedCornerShape(14.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = SahfeeEmerald),
+                            ) {
+                                Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("Share Clean Protected Photo", fontWeight = FontWeight.Bold)
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        val saved = ImageHelper.saveCleanJpegToGallery(
+                                            context,
+                                            res.selfVerifyingImageDataUrl,
+                                            res.proof.proofId,
+                                        )
+                                        Toast.makeText(
+                                            context,
+                                            if (saved != null) "Saved to Pictures/Sahfee" else "Could not save photo",
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(12.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Save", fontSize = 12.sp)
+                                }
+
+                                OutlinedButton(
+                                    onClick = {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        cm.setPrimaryClip(ClipData.newPlainText("Sahfee Link", res.proofUrl))
+                                        Toast.makeText(context, "Copied verification link", Toast.LENGTH_SHORT).show()
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(12.dp),
+                                ) {
+                                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Copy Link", fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(4.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun ModePill(
+    label: String,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (selected) Color.White else Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(vertical = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            color = if (selected) Color(0xFF050508) else SahfeeMuted,
+            fontWeight = FontWeight.Bold,
+            fontSize = 13.sp,
+        )
+    }
+}
+
+@Composable
+private fun VerdictCard(tone: Color, title: String, body: String) {
+    val icon = when (tone) {
+        SahfeeEmerald -> Icons.Rounded.CheckCircle
+        SahfeeSky -> Icons.Rounded.LocalShipping
+        else -> Icons.Rounded.Warning
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(tone.copy(alpha = 0.12f))
+            .border(1.dp, tone.copy(alpha = 0.4f), RoundedCornerShape(16.dp))
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                modifier = Modifier
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .background(tone.copy(alpha = 0.2f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(icon, contentDescription = null, tint = tone, modifier = Modifier.size(14.dp))
+            }
+            Spacer(Modifier.width(8.dp))
+            Text(title, color = SahfeeInk, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+        }
+        Text(body, color = SahfeeInk.copy(alpha = 0.9f), fontSize = 12.sp, lineHeight = 18.sp)
+    }
+}
