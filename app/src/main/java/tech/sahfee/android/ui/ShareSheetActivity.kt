@@ -9,7 +9,11 @@ import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material3.Switch
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -68,6 +72,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import tech.sahfee.android.crypto.Ed25519Verifier
+import tech.sahfee.android.data.BatchAnchorInput
+import tech.sahfee.android.data.BatchGalleryPhotoInput
+import tech.sahfee.android.data.CreateBatchProofRequest
+import tech.sahfee.android.data.CreateBatchProofResponse
 import tech.sahfee.android.data.CreateProofRequest
 import tech.sahfee.android.data.CreateProofResponse
 import tech.sahfee.android.data.ImageHelper
@@ -75,6 +83,7 @@ import tech.sahfee.android.data.LivenessSummary
 import tech.sahfee.android.data.ProofVaultStore
 import tech.sahfee.android.data.SahfeeApiClient
 import tech.sahfee.android.data.SavedProofItem
+import tech.sahfee.android.data.SubmitChallengeRequest
 import tech.sahfee.android.data.VerifyRequest
 import tech.sahfee.android.data.VerifyResult
 import tech.sahfee.android.ui.theme.SahfeeAmber
@@ -171,12 +180,17 @@ private fun ShareSheetOverlay(
     var verifyResult by remember { mutableStateOf<VerifyResult?>(null) }
     var checkError by remember { mutableStateOf<String?>(null) }
 
-    // Protect mode state
-    var itemTitle by remember { mutableStateOf("") }
+    // Protect mode state (supports 1..8 gallery photos + mandatory 1 Live Anchor Shot)
     var ownerHandle by remember { mutableStateOf(vault.sellerHandle) }
+    var hashOnlyMode by remember { mutableStateOf(vault.defaultPrivacyMode == "hash_only") }
     var protecting by remember { mutableStateOf(false) }
     var createdResponse by remember { mutableStateOf<CreateProofResponse?>(null) }
+    var batchResponse by remember { mutableStateOf<CreateBatchProofResponse?>(null) }
+    var showBatchDetails by remember { mutableStateOf(false) }
     var protectError by remember { mutableStateOf<String?>(null) }
+    var anchorCaptureUri by remember { mutableStateOf<Uri?>(null) }
+    var challengeTargetProofId by remember { mutableStateOf<String?>(null) }
+    var challengeFeedback by remember { mutableStateOf<String?>(null) }
 
     suspend fun runCheck(img: ImageHelper.PreparedImage, sellerFilter: String) {
         checking = true
@@ -212,6 +226,137 @@ private fun ShareSheetOverlay(
                 .onFailure { checkError = it.message ?: "Could not reach Sahfee server." }
         } finally {
             checking = false
+        }
+    }
+
+    // Camera launcher for 1 Live Anchor Shot (Pillar 1) or Live Challenge Override (Pillar 4)
+    val cameraLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { success ->
+        val capturedUri = anchorCaptureUri
+        if (!success || capturedUri == null) return@rememberLauncherForActivityResult
+
+        val targetDisputeId = challengeTargetProofId
+        if (targetDisputeId != null) {
+            challengeTargetProofId = null
+            scope.launch {
+                checking = true
+                challengeFeedback = null
+                try {
+                    val liveImg = withContext(Dispatchers.IO) {
+                        ImageHelper.loadAndAnalyze(context, capturedUri)
+                    }
+                    val ch = apiClient.initiateChallenge(targetDisputeId, "dispute").getOrThrow()
+                    val hkdf = vault.prepareHkdfOwnership()
+                    val sub = apiClient.submitChallenge(
+                        proofId = targetDisputeId,
+                        challengeId = ch.challengeId,
+                        input = SubmitChallengeRequest(
+                            imageDataUrl = liveImg.jpegDataUrl,
+                            pHashHex = liveImg.pHashHex,
+                            liveness = LivenessSummary(
+                                score = 96.0,
+                                method = "Android Live Challenge (${ch.nonceCode})",
+                                screenCheckPassed = true,
+                            ),
+                            visualDescriptor = liveImg.visualDescriptor,
+                            ownerLabel = vault.sellerHandle,
+                            ownerSecretHash = hkdf.ownerSecretHash,
+                            secretSalt = hkdf.secretSalt,
+                        ),
+                    ).getOrThrow()
+
+                    vault.upsertProof(
+                        SavedProofItem(
+                            proofId = sub.challengerProof.proofId,
+                            itemTitle = sub.challengerProof.itemTitle,
+                            ownerLabel = sub.challengerProof.ownerLabel,
+                            ownerSecret = hkdf.ownerSecret,
+                            proofUrl = "${vault.apiBaseUrl}/p/${sub.challengerProof.proofId}",
+                            pHashHex = sub.challengerProof.pHashHex,
+                            status = sub.challengerProof.status,
+                            capturedAt = sub.challengerProof.capturedAt,
+                            secretSalt = hkdf.secretSalt,
+                        )
+                    )
+                    challengeFeedback = "Proof flagged Disputed! Your live counter-proof (${sub.challengerProof.proofId}) is active."
+                    prepared?.let { runCheck(it, claimedSeller) }
+                } catch (e: Exception) {
+                    checkError = e.message ?: "Live Challenge failed."
+                } finally {
+                    checking = false
+                }
+            }
+            return@rememberLauncherForActivityResult
+        }
+
+        // Gallery Multi-Select + 1 Live Anchor Shot submission
+        scope.launch {
+            protecting = true
+            protectError = null
+            try {
+                val handle = ownerHandle.trim().ifBlank { "@my_listings" }
+                vault.sellerHandle = handle
+                val privacy = if (hashOnlyMode) "hash_only" else "standard"
+
+                val anchorImg = withContext(Dispatchers.IO) {
+                    ImageHelper.loadAndAnalyze(context, capturedUri)
+                }
+                val galleryImgs = withContext(Dispatchers.IO) {
+                    imageUris.take(8).map { uri -> ImageHelper.loadAndAnalyze(context, uri) }
+                }
+                val hkdf = vault.prepareHkdfOwnership()
+
+                apiClient.createLiveAnchoredBatch(
+                    CreateBatchProofRequest(
+                        itemTitle = "Verified Listing (${galleryImgs.size + 1} photos)",
+                        ownerLabel = handle,
+                        privacyMode = privacy,
+                        ownerSecretHash = hkdf.ownerSecretHash,
+                        secretSalt = hkdf.secretSalt,
+                        anchor = BatchAnchorInput(
+                            imageDataUrl = anchorImg.jpegDataUrl,
+                            pHashHex = anchorImg.pHashHex,
+                            liveness = LivenessSummary(
+                                score = 98.0,
+                                method = "Android Live Anchor Camera",
+                                screenCheckPassed = true,
+                            ),
+                            visualDescriptor = anchorImg.visualDescriptor,
+                        ),
+                        galleryPhotos = galleryImgs.map { g ->
+                            BatchGalleryPhotoInput(
+                                imageDataUrl = g.jpegDataUrl,
+                                pHashHex = g.pHashHex,
+                                visualDescriptor = g.visualDescriptor,
+                            )
+                        },
+                    )
+                ).onSuccess { res ->
+                    batchResponse = res
+                    vault.upsertProof(
+                        SavedProofItem(
+                            proofId = res.masterProof.proofId,
+                            itemTitle = res.masterProof.itemTitle,
+                            ownerLabel = res.masterProof.ownerLabel,
+                            ownerSecret = hkdf.ownerSecret,
+                            proofUrl = res.proofUrl,
+                            pHashHex = res.masterProof.pHashHex,
+                            status = res.masterProof.status,
+                            capturedAt = res.masterProof.capturedAt,
+                            secretSalt = hkdf.secretSalt,
+                            privacyMode = privacy,
+                            proofTier = "live_anchored",
+                        )
+                    )
+                }.onFailure { err ->
+                    protectError = err.message ?: "Could not verify photos. Please try again."
+                }
+            } catch (e: Exception) {
+                protectError = e.message ?: "Could not read live photo."
+            } finally {
+                protecting = false
+            }
         }
     }
 
@@ -280,8 +425,13 @@ private fun ShareSheetOverlay(
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 16.sp,
                             )
+                            val selectedCount = minOf(imageUris.size, 8)
                             Text(
-                                text = if (imageUris.size > 1) "${imageUris.size} photos selected" else "Clean photos · Zero watermarks",
+                                text = when {
+                                    imageUris.size > 8 -> "8 of ${imageUris.size} photos selected (max 8)"
+                                    selectedCount > 1 -> "$selectedCount photos selected"
+                                    else -> "Clean photos · No watermarks"
+                                },
                                 color = SahfeeMuted,
                                 fontSize = 12.sp,
                             )
@@ -339,10 +489,11 @@ private fun ShareSheetOverlay(
                             strokeWidth = 2.5.dp,
                         )
                         Spacer(Modifier.width(12.dp))
-                        Text("Reading photo fingerprint…", color = SahfeeMuted, fontSize = 13.sp)
+                        Text("Preparing photo…", color = SahfeeMuted, fontSize = 13.sp)
                     }
                 } else {
                     val img = prepared!!
+                    val selectedCount = minOf(imageUris.size, 8)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -362,17 +513,21 @@ private fun ShareSheetOverlay(
                         Spacer(Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = if (img.embeddedProof != null) {
-                                    "Hidden Sahfee receipt found"
-                                } else {
-                                    "Visual fingerprint computed on-device"
+                                text = when {
+                                    img.embeddedProof != null -> "Sahfee verification found"
+                                    mode == ShareMode.PROTECT -> "$selectedCount photo${if (selectedCount > 1) "s" else ""} ready to verify"
+                                    else -> "Ready to check"
                                 },
                                 color = SahfeeInk,
                                 fontWeight = FontWeight.SemiBold,
                                 fontSize = 13.sp,
                             )
                             Text(
-                                text = "pHash: ${img.pHashHex}",
+                                text = when {
+                                    img.embeddedProof != null -> "Embedded authenticity record detected"
+                                    mode == ShareMode.PROTECT -> "No visible watermarks will be added"
+                                    else -> "Checking authenticity and ownership"
+                                },
                                 color = SahfeeMuted,
                                 fontSize = 11.sp,
                             )
@@ -404,7 +559,7 @@ private fun ShareSheetOverlay(
                                     strokeWidth = 2.dp,
                                 )
                                 Spacer(Modifier.width(10.dp))
-                                Text("Checking with Sahfee…", color = SahfeeMuted, fontSize = 13.sp)
+                                Text("Checking photo…", color = SahfeeMuted, fontSize = 13.sp)
                             }
                         }
 
@@ -412,8 +567,8 @@ private fun ShareSheetOverlay(
                             if (offlineVerifiedValid == true) {
                                 VerdictCard(
                                     tone = SahfeeEmerald,
-                                    title = "Verified Offline (Server Unreachable)",
-                                    body = "The invisible Ed25519 signature inside this photo is valid for proof ${img.embeddedProof?.manifest?.proofId}.",
+                                    title = "Verified Offline",
+                                    body = "This photo carries a valid Sahfee verification record even without an internet connection.",
                                 )
                             } else {
                                 Text(checkError!!, color = SahfeeRed, fontSize = 12.sp)
@@ -424,16 +579,49 @@ private fun ShareSheetOverlay(
                             val tone = when (result.verdict) {
                                 "authentic" -> SahfeeEmerald
                                 "in_transit" -> SahfeeSky
-                                "unverified" -> SahfeeAmber
+                                "unverified", "disputed" -> SahfeeAmber
                                 else -> SahfeeRed
                             }
+                            val agentNote = result.match?.authorizedAgentMatch?.let { ag ->
+                                "\nAuthorized Agent: ${ag.agentLabel} (for Owner ${ag.ownerLabel})"
+                            }.orEmpty()
                             val extra = result.match?.let { m ->
                                 "\nOwner: ${m.proof.ownerLabel} · Match: ${m.similarityPercent}%"
                             }.orEmpty()
                             VerdictCard(
                                 tone = tone,
                                 title = result.headline,
-                                body = result.summary + extra,
+                                body = result.summary + agentNote + extra,
+                            )
+
+                            if (result.match != null && result.verdict != "reported_stolen") {
+                                OutlinedButton(
+                                    onClick = {
+                                        challengeTargetProofId = result.match.proof.proofId
+                                        val uri = ImageHelper.createCameraCaptureUri(context)
+                                        anchorCaptureUri = uri
+                                        cameraLauncher.launch(uri)
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(12.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Warning, contentDescription = null, tint = SahfeeAmber, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        "I Physically Have This Item — Live Challenge",
+                                        color = SahfeeAmber,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
+                            }
+                        }
+
+                        if (challengeFeedback != null) {
+                            VerdictCard(
+                                tone = SahfeeEmerald,
+                                title = "Live Challenge Submitted",
+                                body = challengeFeedback!!,
                             )
                         }
 
@@ -455,16 +643,7 @@ private fun ShareSheetOverlay(
 
                     // --- PROTECT MODE ---
                     if (mode == ShareMode.PROTECT) {
-                        if (createdResponse == null) {
-                            OutlinedTextField(
-                                value = itemTitle,
-                                onValueChange = { itemTitle = it },
-                                label = { Text("What is this photo of?") },
-                                placeholder = { Text("e.g. MacBook Pro 16\" or Sunset Skyline") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-
+                        if (createdResponse == null && batchResponse == null) {
                             OutlinedTextField(
                                 value = ownerHandle,
                                 onValueChange = { ownerHandle = it },
@@ -473,50 +652,45 @@ private fun ShareSheetOverlay(
                                 modifier = Modifier.fillMaxWidth(),
                             )
 
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(SahfeeSurfaceAlt)
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        "Private Verification",
+                                        color = SahfeeInk,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                    Text(
+                                        "Verify without uploading your original photos",
+                                        color = SahfeeMuted,
+                                        fontSize = 11.sp,
+                                    )
+                                }
+                                Switch(
+                                    checked = hashOnlyMode,
+                                    onCheckedChange = { hashOnlyMode = it },
+                                )
+                            }
+
                             if (protectError != null) {
                                 Text(protectError!!, color = SahfeeRed, fontSize = 12.sp)
                             }
 
+                            // Primary Pillar 1 Flow: 1 Live Anchor Shot to verify 1..8 shared gallery photos
                             Button(
                                 onClick = {
-                                    scope.launch {
-                                        protecting = true
-                                        protectError = null
-                                        val handle = ownerHandle.trim().ifBlank { "@my_listings" }
-                                        vault.sellerHandle = handle
-                                        val title = itemTitle.trim().ifBlank { "Protected Photo" }
-
-                                        apiClient.createProof(
-                                            CreateProofRequest(
-                                                itemTitle = title,
-                                                imageDataUrl = img.jpegDataUrl,
-                                                pHashHex = img.pHashHex,
-                                                ownerLabel = handle,
-                                                liveness = LivenessSummary(
-                                                    score = 98.5,
-                                                    method = "Android Share Extension",
-                                                    screenCheckPassed = true,
-                                                ),
-                                            )
-                                        ).onSuccess { res ->
-                                            createdResponse = res
-                                            vault.upsertProof(
-                                                SavedProofItem(
-                                                    proofId = res.proof.proofId,
-                                                    itemTitle = res.proof.itemTitle,
-                                                    ownerLabel = res.proof.ownerLabel,
-                                                    ownerSecret = res.ownerSecret,
-                                                    proofUrl = res.proofUrl,
-                                                    pHashHex = res.proof.pHashHex,
-                                                    status = res.proof.status,
-                                                    capturedAt = res.proof.capturedAt,
-                                                )
-                                            )
-                                        }.onFailure { err ->
-                                            protectError = err.message ?: "Could not protect photo."
-                                        }
-                                        protecting = false
-                                    }
+                                    challengeTargetProofId = null
+                                    val uri = ImageHelper.createCameraCaptureUri(context)
+                                    anchorCaptureUri = uri
+                                    cameraLauncher.launch(uri)
                                 },
                                 enabled = !protecting,
                                 modifier = Modifier
@@ -532,18 +706,134 @@ private fun ShareSheetOverlay(
                                         strokeWidth = 2.dp,
                                     )
                                     Spacer(Modifier.width(8.dp))
+                                } else {
+                                    Icon(Icons.Rounded.CameraAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(8.dp))
                                 }
+                                val count = minOf(imageUris.size, 8)
                                 Text(
-                                    text = if (protecting) "Sealing Clean Photo…" else "Protect Clean Photo",
+                                    text = if (protecting) {
+                                        "Verifying photos…"
+                                    } else if (count > 1) {
+                                        "Verify $count Photos With 1 Live Photo"
+                                    } else {
+                                        "Verify With 1 Live Photo"
+                                    },
                                     fontWeight = FontWeight.Bold,
                                 )
+                            }
+                        } else if (batchResponse != null) {
+                            val res = batchResponse!!
+                            val verifiedCount = res.selfVerifyingImages.size.coerceAtLeast(1)
+                            val privacyNote = if (hashOnlyMode) {
+                                "Only a secure fingerprint was saved—your original photos stayed private."
+                            } else {
+                                "Buyers can now confirm these photos are yours."
+                            }
+                            VerdictCard(
+                                tone = SahfeeEmerald,
+                                title = if (verifiedCount == 1) "Photo Verified" else "$verifiedCount Photos Verified",
+                                body = "Protected for ${res.masterProof.ownerLabel} with no visible watermarks. $privacyNote",
+                            )
+                            Button(
+                                onClick = {
+                                    runCatching {
+                                        val shareIntent = ImageHelper.buildShareVerifiedPhotosIntent(
+                                            context = context,
+                                            images = res.selfVerifyingImages.map { it.proofId to it.dataUrl },
+                                            proofUrl = res.proofUrl,
+                                        )
+                                        context.startActivity(
+                                            Intent.createChooser(shareIntent, "Share verified photos")
+                                        )
+                                    }.onFailure {
+                                        Toast.makeText(context, "Could not open share sheet", Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp),
+                                shape = RoundedCornerShape(14.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = SahfeeEmerald),
+                            ) {
+                                Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = if (verifiedCount == 1) "Share Verified Photo" else "Share Verified Photos",
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        var savedCount = 0
+                                        res.selfVerifyingImages.forEach { item ->
+                                            if (ImageHelper.saveCleanJpegToGallery(context, item.dataUrl, item.proofId) != null) {
+                                                savedCount++
+                                            }
+                                        }
+                                        Toast.makeText(
+                                            context,
+                                            "Saved $savedCount photo${if (savedCount == 1) "" else "s"} to Pictures/Sahfee",
+                                            Toast.LENGTH_LONG,
+                                        ).show()
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(12.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Save to Gallery", fontSize = 12.sp)
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        cm.setPrimaryClip(ClipData.newPlainText("Sahfee Link", res.proofUrl))
+                                        Toast.makeText(context, "Verification link copied", Toast.LENGTH_SHORT).show()
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(12.dp),
+                                ) {
+                                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Copy Link", fontSize = 12.sp)
+                                }
+                            }
+                            Text(
+                                text = if (showBatchDetails) "Hide verification details" else "View verification details",
+                                color = SahfeeMuted,
+                                fontSize = 12.sp,
+                                modifier = Modifier
+                                    .clickable { showBatchDetails = !showBatchDetails }
+                                    .padding(vertical = 2.dp),
+                            )
+                            if (showBatchDetails) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(SahfeeSurfaceAlt)
+                                        .padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Text("Proof ID: ${res.masterProof.proofId}", color = SahfeeMuted, fontSize = 11.sp)
+                                    Text(
+                                        "Privacy: ${if (hashOnlyMode) "Private (fingerprint only)" else "Standard"}",
+                                        color = SahfeeMuted,
+                                        fontSize = 11.sp,
+                                    )
+                                    Text("Link: ${res.proofUrl}", color = SahfeeMuted, fontSize = 11.sp)
+                                }
                             }
                         } else {
                             val res = createdResponse!!
                             VerdictCard(
                                 tone = SahfeeEmerald,
-                                title = "Photo Protected (Zero Watermarks)",
-                                body = "Hidden proof ${res.proof.proofId} sealed for ${res.proof.ownerLabel}. Your photo looks 100% clean—share it anywhere and stolen screenshots will be caught.",
+                                title = "Photo Verified",
+                                body = "Protected for ${res.proof.ownerLabel} with no visible watermarks. Buyers can now confirm this photo is yours.",
                             )
 
                             Button(

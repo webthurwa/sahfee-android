@@ -1,7 +1,9 @@
 package tech.sahfee.android.data
 
+import android.content.ClipData
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
@@ -30,6 +32,7 @@ object ImageHelper {
         val jpegDataUrl: String,
         val pHashHex: String,
         val embeddedProof: SignedProof?,
+        val visualDescriptor: VisualDescriptor,
     )
 
     fun loadAndAnalyze(context: Context, uri: Uri, maxDimension: Int = 1280): PreparedImage {
@@ -44,8 +47,9 @@ object ImageHelper {
             ?: throw IllegalStateException("Unsupported or corrupted image file.")
         val rotated = applyExifOrientation(rawBytes, decoded)
 
-        // 3. Compute exact 64-bit DCT perceptual hash matching Sahfee Server
+        // 3. Compute exact 64-bit DCT perceptual hash & VisualDescriptor matching Sahfee Server
         val pHash = PerceptualHash.computeFromBitmap(rotated)
+        val visualDescriptor = VisualDescriptorExtractor.extractFromBitmap(rotated)
 
         // 4. Preserve original bytes if already a clean SAHFEE:v1 JPEG; otherwise encode clean JPEG
         val jpegDataUrl = if (embeddedProof != null && rawBytes.size <= 6 * 1024 * 1024) {
@@ -61,6 +65,7 @@ object ImageHelper {
             jpegDataUrl = jpegDataUrl,
             pHashHex = pHash.hex,
             embeddedProof = embeddedProof,
+            visualDescriptor = visualDescriptor,
         )
     }
 
@@ -107,6 +112,56 @@ object ImageHelper {
         val dir = File(context.cacheDir, "sahfee_exports").apply { mkdirs() }
         val file = File(dir, "Sahfee_${proofId}.jpg")
         file.writeBytes(bytes)
+        return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+    }
+
+    /**
+     * Writes one or more self-verifying JPEGs to app cache and builds a ready-to-launch
+     * Android Share Intent (ACTION_SEND or ACTION_SEND_MULTIPLE) with read URI grants
+     * so sellers can post straight to marketplaces or WhatsApp without duplicating Gallery files.
+     */
+    fun buildShareVerifiedPhotosIntent(
+        context: Context,
+        images: List<Pair<String, String>>,
+        proofUrl: String,
+    ): Intent {
+        val uris = ArrayList<Uri>(images.size)
+        images.forEach { (proofId, dataUrl) ->
+            uris.add(writeTempShareableJpeg(context, dataUrl, proofId))
+        }
+        require(uris.isNotEmpty()) { "No verified photos available to share." }
+
+        val clip = ClipData.newRawUri("Verified Photo", uris.first())
+        for (i in 1 until uris.size) {
+            clip.addItem(ClipData.Item(uris[i]))
+        }
+
+        return if (uris.size == 1) {
+            Intent(Intent.ACTION_SEND).apply {
+                type = "image/jpeg"
+                putExtra(Intent.EXTRA_STREAM, uris.first())
+                putExtra(Intent.EXTRA_TEXT, "Verify photo: $proofUrl")
+                clipData = clip
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        } else {
+            Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                type = "image/jpeg"
+                putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+                putExtra(Intent.EXTRA_TEXT, "Verify photos: $proofUrl")
+                clipData = clip
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }
+    }
+
+    /**
+     * Creates a temporary FileProvider content:// URI for capturing a 1 Live Anchor Shot
+     * via Android's native Camera (`ActivityResultContracts.TakePicture`).
+     */
+    fun createCameraCaptureUri(context: Context): Uri {
+        val dir = File(context.cacheDir, "sahfee_exports").apply { mkdirs() }
+        val file = File(dir, "live_anchor_${System.currentTimeMillis()}.jpg")
         return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
     }
 

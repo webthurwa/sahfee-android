@@ -11,6 +11,15 @@ data class LivenessSummary(
 )
 
 @Serializable
+data class VisualDescriptor(
+    val colorHistogram: List<Double>,
+    val spatialGrid: List<Double>,
+    val edgeHistogram: List<Double>,
+    val width: Int? = null,
+    val height: Int? = null,
+)
+
+@Serializable
 data class ProofManifest(
     val version: String = "1",
     val proofId: String,
@@ -41,6 +50,39 @@ data class TransferHistoryEntry(
 )
 
 @Serializable
+data class AuthorizedAgent(
+    val agentId: String,
+    val agentLabel: String,
+    val canAttachOwnPhotos: Boolean = true,
+    val status: String = "active",
+    val createdAt: String = "",
+    val expiresAt: String = "",
+    val revokedAt: String? = null,
+    val attachedProofIds: List<String> = emptyList(),
+)
+
+@Serializable
+data class AuthorizedAgentMatch(
+    val agentId: String,
+    val agentLabel: String,
+    val ownerLabel: String,
+    val masterProofId: String,
+    val expiresAt: String = "",
+)
+
+@Serializable
+data class DisputeRecord(
+    val challengeId: String,
+    val challengerProofId: String,
+    val openedAt: String,
+    val counterDeadlineAt: String,
+    val similarityScore: Int = 0,
+    val originalityWin: Boolean = false,
+    val resolution: String = "pending_counter",
+    val resolvedAt: String? = null,
+)
+
+@Serializable
 data class PublicProofRecord(
     val proofId: String,
     val itemTitle: String,
@@ -57,6 +99,18 @@ data class PublicProofRecord(
     val transferCount: Int = 0,
     val transferHistory: List<TransferHistoryEntry> = emptyList(),
     val signedProof: SignedProof? = null,
+    val proofTier: String? = null,
+    val privacyMode: String? = null,
+    val imageStored: Boolean? = null,
+    val anchorProofId: String? = null,
+    val bundleId: String? = null,
+    val attachedProofIds: List<String>? = null,
+    val anchorSimilarityScore: Int? = null,
+    val dispute: DisputeRecord? = null,
+    val authorizedAgents: List<AuthorizedAgent>? = null,
+    val parentProofId: String? = null,
+    val authorizedAgentId: String? = null,
+    val authorizedAgentLabel: String? = null,
 )
 
 @Serializable
@@ -66,14 +120,175 @@ data class CreateProofRequest(
     val pHashHex: String? = null,
     val ownerLabel: String? = null,
     val liveness: LivenessSummary? = null,
+    val privacyMode: String = "standard",
+    val ownerSecretHash: String? = null,
+    val secretSalt: String? = null,
+    val visualDescriptor: VisualDescriptor? = null,
 )
 
 @Serializable
 data class CreateProofResponse(
     val proof: PublicProofRecord,
-    val ownerSecret: String,
+    val ownerSecret: String? = null,
     val proofUrl: String,
     val selfVerifyingImageDataUrl: String,
+)
+
+// Pillar 1: Gallery Multi-Select + 1 Live Anchor Shot
+@Serializable
+data class BatchAnchorInput(
+    val imageDataUrl: String,
+    val pHashHex: String? = null,
+    val liveness: LivenessSummary,
+    val visualDescriptor: VisualDescriptor? = null,
+)
+
+@Serializable
+data class BatchGalleryPhotoInput(
+    val imageDataUrl: String,
+    val pHashHex: String? = null,
+    val visualDescriptor: VisualDescriptor? = null,
+)
+
+@Serializable
+data class CreateBatchProofRequest(
+    val itemTitle: String,
+    val ownerLabel: String? = null,
+    val privacyMode: String = "standard",
+    val ownerSecretHash: String? = null,
+    val secretSalt: String? = null,
+    val anchor: BatchAnchorInput,
+    val galleryPhotos: List<BatchGalleryPhotoInput>,
+)
+
+@Serializable
+data class BatchSelfVerifyingImage(
+    val proofId: String,
+    val role: String,
+    val similarityScore: Int = 100,
+    val matchTag: String? = null,
+    val dataUrl: String,
+)
+
+@Serializable
+data class CreateBatchProofResponse(
+    val bundleId: String,
+    val masterProof: PublicProofRecord,
+    val attachedProofs: List<PublicProofRecord> = emptyList(),
+    val ownerSecret: String? = null,
+    val proofUrl: String,
+    val selfVerifyingImages: List<BatchSelfVerifyingImage> = emptyList(),
+)
+
+// Pillar 2: Cascading "Delete All My Data"
+@Serializable
+data class EraseProofItem(
+    val proofId: String,
+    val ownerSecret: String,
+)
+
+@Serializable
+data class EraseUserDataRequest(
+    val items: List<EraseProofItem>,
+    val vaultId: String? = null,
+    val vaultAuthToken: String? = null,
+    val anonymizeTransferredLabels: Boolean = true,
+)
+
+@Serializable
+data class EraseUserDataResponse(
+    val deletedProofs: Int = 0,
+    val deletedClaims: Int = 0,
+    val deletedChallenges: Int = 0,
+    val deletedAgentInvites: Int = 0,
+    val deletedVault: Boolean = false,
+    val anonymizedHistoryCount: Int = 0,
+)
+
+// Pillar 3: Zero-Knowledge Encrypted Vault
+@Serializable
+data class VaultUpsertRequest(
+    val ciphertext: String,
+    val iv: String,
+)
+
+@Serializable
+data class PublicVaultRecord(
+    val vaultId: String,
+    val ciphertext: String,
+    val iv: String,
+    val version: Int = 1,
+    val updatedAt: String = "",
+)
+
+@Serializable
+data class VaultWrapperResponse(
+    val vault: PublicVaultRecord,
+)
+
+// Pillar 4: Live Challenge Dispute
+@Serializable
+data class LiveChallenge(
+    val challengeId: String,
+    val targetProofId: String,
+    val nonceCode: String,
+    val promptText: String,
+    val createdAt: String,
+    val expiresAt: String,
+    val purpose: String = "dispute",
+)
+
+@Serializable
+data class ChallengeWrapperResponse(
+    val challenge: LiveChallenge,
+)
+
+@Serializable
+data class InitiateChallengeRequest(
+    val purpose: String = "dispute",
+)
+
+@Serializable
+data class SubmitChallengeRequest(
+    val imageDataUrl: String,
+    val pHashHex: String? = null,
+    val liveness: LivenessSummary,
+    val visualDescriptor: VisualDescriptor? = null,
+    val ownerLabel: String? = null,
+    val ownerSecretHash: String? = null,
+    val secretSalt: String? = null,
+)
+
+@Serializable
+data class SubmitChallengeResponse(
+    val disputedProof: PublicProofRecord,
+    val challengerProof: PublicProofRecord,
+    val challengerOwnerSecret: String? = null,
+    val similarityScore: Int = 0,
+    val originalityWin: Boolean = false,
+)
+
+// Pillar 5: Authorized Agents
+@Serializable
+data class AuthorizeAgentRequest(
+    val ownerSecret: String,
+    val agentLabel: String,
+    val ttlDays: Int = 14,
+    val canAttachOwnPhotos: Boolean = true,
+)
+
+@Serializable
+data class AuthorizeAgentResponse(
+    val agent: AuthorizedAgent,
+    val token: String,
+    val agentPortalUrl: String,
+    val proof: PublicProofRecord,
+)
+
+@Serializable
+data class RevokeAgentResponse(
+    val proof: PublicProofRecord,
+    val revokedAgentId: String,
 )
 
 @Serializable
@@ -92,6 +307,8 @@ data class VerifyMatchDetails(
     val similarityPercent: Double,
     val hammingDistance: Int,
     val sellerMismatch: Boolean,
+    val authorizedAgentMatch: AuthorizedAgentMatch? = null,
+    val masterProof: PublicProofRecord? = null,
 )
 
 @Serializable
@@ -180,7 +397,11 @@ data class SavedProofItem(
     val pHashHex: String,
     val status: String,
     val capturedAt: String,
+    val secretSalt: String? = null,
+    val privacyMode: String = "standard",
+    val proofTier: String = "live",
     val activeClaimToken: String? = null,
     val activeDeliveryPin: String? = null,
     val activeClaimUrl: String? = null,
+    val authorizedAgents: List<AuthorizedAgent> = emptyList(),
 )
