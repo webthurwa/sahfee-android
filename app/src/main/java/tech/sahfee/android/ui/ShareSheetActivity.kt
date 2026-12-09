@@ -13,7 +13,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material.icons.rounded.CameraAlt
-import androidx.compose.material3.Switch
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -180,9 +179,8 @@ private fun ShareSheetOverlay(
     var verifyResult by remember { mutableStateOf<VerifyResult?>(null) }
     var checkError by remember { mutableStateOf<String?>(null) }
 
-    // Protect mode state (supports 1..8 gallery photos + mandatory 1 Live Anchor Shot)
+    // Protect mode state (supports 1..8 gallery photos + mandatory 1 Live Anchor Shot; always zero photo storage)
     var ownerHandle by remember { mutableStateOf(vault.sellerHandle) }
-    var hashOnlyMode by remember { mutableStateOf(vault.defaultPrivacyMode == "hash_only") }
     var protecting by remember { mutableStateOf(false) }
     var createdResponse by remember { mutableStateOf<CreateProofResponse?>(null) }
     var batchResponse by remember { mutableStateOf<CreateBatchProofResponse?>(null) }
@@ -297,7 +295,7 @@ private fun ShareSheetOverlay(
             try {
                 val handle = ownerHandle.trim().ifBlank { "@my_listings" }
                 vault.sellerHandle = handle
-                val privacy = if (hashOnlyMode) "hash_only" else "standard"
+                val privacy = "hash_only"
 
                 val anchorImg = withContext(Dispatchers.IO) {
                     ImageHelper.loadAndAnalyze(context, capturedUri)
@@ -525,7 +523,7 @@ private fun ShareSheetOverlay(
                             Text(
                                 text = when {
                                     img.embeddedProof != null -> "Embedded authenticity record detected"
-                                    mode == ShareMode.PROTECT -> "No visible watermarks will be added"
+                                    mode == ShareMode.PROTECT -> "No watermarks · Sahfee never stores your photos"
                                     else -> "Checking authenticity and ownership"
                                 },
                                 color = SahfeeMuted,
@@ -652,39 +650,11 @@ private fun ShareSheetOverlay(
                                 modifier = Modifier.fillMaxWidth(),
                             )
 
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(SahfeeSurfaceAlt)
-                                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        "Private Verification",
-                                        color = SahfeeInk,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Bold,
-                                    )
-                                    Text(
-                                        "Verify without uploading your original photos",
-                                        color = SahfeeMuted,
-                                        fontSize = 11.sp,
-                                    )
-                                }
-                                Switch(
-                                    checked = hashOnlyMode,
-                                    onCheckedChange = { hashOnlyMode = it },
-                                )
-                            }
-
                             if (protectError != null) {
                                 Text(protectError!!, color = SahfeeRed, fontSize = 12.sp)
                             }
 
-                            // Primary Pillar 1 Flow: 1 Live Anchor Shot to verify 1..8 shared gallery photos
+                            // Primary Pillar 1 Flow: 1 Live Photo to verify 1..8 shared gallery photos
                             Button(
                                 onClick = {
                                     challengeTargetProofId = null
@@ -725,15 +695,10 @@ private fun ShareSheetOverlay(
                         } else if (batchResponse != null) {
                             val res = batchResponse!!
                             val verifiedCount = res.selfVerifyingImages.size.coerceAtLeast(1)
-                            val privacyNote = if (hashOnlyMode) {
-                                "Only a secure fingerprint was saved—your original photos stayed private."
-                            } else {
-                                "Buyers can now confirm these photos are yours."
-                            }
                             VerdictCard(
                                 tone = SahfeeEmerald,
                                 title = if (verifiedCount == 1) "Photo Verified" else "$verifiedCount Photos Verified",
-                                body = "Protected for ${res.masterProof.ownerLabel} with no visible watermarks. $privacyNote",
+                                body = "Protected for ${res.masterProof.ownerLabel} with no watermarks. Sahfee did not store your photos.",
                             )
                             Button(
                                 onClick = {
@@ -763,45 +728,6 @@ private fun ShareSheetOverlay(
                                     fontWeight = FontWeight.Bold,
                                 )
                             }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                OutlinedButton(
-                                    onClick = {
-                                        var savedCount = 0
-                                        res.selfVerifyingImages.forEach { item ->
-                                            if (ImageHelper.saveCleanJpegToGallery(context, item.dataUrl, item.proofId) != null) {
-                                                savedCount++
-                                            }
-                                        }
-                                        Toast.makeText(
-                                            context,
-                                            "Saved $savedCount photo${if (savedCount == 1) "" else "s"} to Pictures/Sahfee",
-                                            Toast.LENGTH_LONG,
-                                        ).show()
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(12.dp),
-                                ) {
-                                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Save to Gallery", fontSize = 12.sp)
-                                }
-                                OutlinedButton(
-                                    onClick = {
-                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                        cm.setPrimaryClip(ClipData.newPlainText("Sahfee Link", res.proofUrl))
-                                        Toast.makeText(context, "Verification link copied", Toast.LENGTH_SHORT).show()
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(12.dp),
-                                ) {
-                                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Copy Link", fontSize = 12.sp)
-                                }
-                            }
                             Text(
                                 text = if (showBatchDetails) "Hide verification details" else "View verification details",
                                 color = SahfeeMuted,
@@ -817,15 +743,20 @@ private fun ShareSheetOverlay(
                                         .clip(RoundedCornerShape(12.dp))
                                         .background(SahfeeSurfaceAlt)
                                         .padding(12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     Text("Proof ID: ${res.masterProof.proofId}", color = SahfeeMuted, fontSize = 11.sp)
+                                    Text("Privacy: Zero photo storage (fingerprint only)", color = SahfeeMuted, fontSize = 11.sp)
                                     Text(
-                                        "Privacy: ${if (hashOnlyMode) "Private (fingerprint only)" else "Standard"}",
-                                        color = SahfeeMuted,
+                                        text = "Link: ${res.proofUrl} (tap to copy)",
+                                        color = SahfeeEmerald,
                                         fontSize = 11.sp,
+                                        modifier = Modifier.clickable {
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                            cm.setPrimaryClip(ClipData.newPlainText("Sahfee Link", res.proofUrl))
+                                            Toast.makeText(context, "Verification link copied", Toast.LENGTH_SHORT).show()
+                                        },
                                     )
-                                    Text("Link: ${res.proofUrl}", color = SahfeeMuted, fontSize = 11.sp)
                                 }
                             }
                         } else {

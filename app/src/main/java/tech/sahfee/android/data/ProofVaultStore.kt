@@ -55,14 +55,9 @@ class ProofVaultStore(context: Context) {
         }
 
     var defaultPrivacyMode: String
-        get() = if (prefs.getString(KEY_PRIVACY_MODE, "standard") == "hash_only") {
-            "hash_only"
-        } else {
-            "standard"
-        }
-        set(value) {
-            val clean = if (value == "hash_only") "hash_only" else "standard"
-            prefs.edit().putString(KEY_PRIVACY_MODE, clean).apply()
+        get() = "hash_only"
+        set(_) {
+            prefs.edit().putString(KEY_PRIVACY_MODE, "hash_only").apply()
         }
 
     fun getOrCreateMasterKey(): ByteArray {

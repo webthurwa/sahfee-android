@@ -120,7 +120,7 @@ data class CreateProofRequest(
     val pHashHex: String? = null,
     val ownerLabel: String? = null,
     val liveness: LivenessSummary? = null,
-    val privacyMode: String = "standard",
+    val privacyMode: String = "hash_only",
     val ownerSecretHash: String? = null,
     val secretSalt: String? = null,
     val visualDescriptor: VisualDescriptor? = null,
@@ -154,7 +154,7 @@ data class BatchGalleryPhotoInput(
 data class CreateBatchProofRequest(
     val itemTitle: String,
     val ownerLabel: String? = null,
-    val privacyMode: String = "standard",
+    val privacyMode: String = "hash_only",
     val ownerSecretHash: String? = null,
     val secretSalt: String? = null,
     val anchor: BatchAnchorInput,

@@ -33,9 +33,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteForever
-import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.LocalShipping
 import androidx.compose.material.icons.rounded.PhotoLibrary
@@ -51,7 +49,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -124,7 +121,6 @@ private fun SahfeeHomeScreen(vault: ProofVaultStore) {
 
     var apiUrl by remember { mutableStateOf(vault.apiBaseUrl) }
     var sellerHandle by remember { mutableStateOf(vault.sellerHandle) }
-    var defaultPrivacyMode by remember { mutableStateOf(vault.defaultPrivacyMode) }
     var proofs by remember { mutableStateOf(vault.listProofs()) }
     var showSettings by remember { mutableStateOf(false) }
     var agentModalItem by remember { mutableStateOf<SavedProofItem?>(null) }
@@ -158,7 +154,7 @@ private fun SahfeeHomeScreen(vault: ProofVaultStore) {
                     CreateBatchProofRequest(
                         itemTitle = "Verified Listing (${galleryImgs.size + 1} photos)",
                         ownerLabel = sellerHandle,
-                        privacyMode = defaultPrivacyMode,
+                        privacyMode = "hash_only",
                         ownerSecretHash = hkdf.ownerSecretHash,
                         secretSalt = hkdf.secretSalt,
                         anchor = BatchAnchorInput(
@@ -191,7 +187,7 @@ private fun SahfeeHomeScreen(vault: ProofVaultStore) {
                             status = res.masterProof.status,
                             capturedAt = res.masterProof.capturedAt,
                             secretSalt = hkdf.secretSalt,
-                            privacyMode = defaultPrivacyMode,
+                            privacyMode = "hash_only",
                             proofTier = "live_anchored",
                         )
                     )
@@ -254,7 +250,7 @@ private fun SahfeeHomeScreen(vault: ProofVaultStore) {
                     Column {
                         Text("Sahfee", color = SahfeeInk, fontWeight = FontWeight.Bold, fontSize = 18.sp)
                         Text(
-                            "$sellerHandle · ${if (defaultPrivacyMode == "hash_only") "Private Mode" else "Standard"}",
+                            "$sellerHandle · Zero photo storage",
                             color = SahfeeMuted,
                             fontSize = 12.sp,
                         )
@@ -290,7 +286,7 @@ private fun SahfeeHomeScreen(vault: ProofVaultStore) {
                         fontSize = 16.sp,
                     )
                     Text(
-                        "Pick up to 8 photos from your Gallery, then take 1 quick live photo of the item. No visible watermarks are added.",
+                        "Pick up to 8 photos from your Gallery, then take 1 quick live photo of the item. No watermarks—Sahfee never stores your photos.",
                         color = SahfeeMuted,
                         fontSize = 13.sp,
                         lineHeight = 19.sp,
@@ -325,7 +321,6 @@ private fun SahfeeHomeScreen(vault: ProofVaultStore) {
             lastBatchResult?.let { res ->
                 item {
                     val count = res.selfVerifyingImages.size.coerceAtLeast(1)
-                    val isPrivate = res.masterProof.privacyMode == "hash_only" || defaultPrivacyMode == "hash_only"
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -360,11 +355,7 @@ private fun SahfeeHomeScreen(vault: ProofVaultStore) {
                             }
                         }
                         Text(
-                            text = if (isPrivate) {
-                                "Protected for ${res.masterProof.ownerLabel} with no visible watermarks. Only a secure fingerprint was saved—your original photos stayed private."
-                            } else {
-                                "Protected for ${res.masterProof.ownerLabel} with no visible watermarks. Buyers can now confirm these photos are yours."
-                            },
+                            text = "Protected for ${res.masterProof.ownerLabel} with no watermarks. Sahfee did not store your photos.",
                             color = SahfeeInk.copy(alpha = 0.9f),
                             fontSize = 12.sp,
                             lineHeight = 18.sp,
@@ -396,45 +387,6 @@ private fun SahfeeHomeScreen(vault: ProofVaultStore) {
                                 if (count == 1) "Share Verified Photo" else "Share Verified Photos",
                                 fontWeight = FontWeight.Bold,
                             )
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            OutlinedButton(
-                                onClick = {
-                                    var savedCount = 0
-                                    res.selfVerifyingImages.forEach { img ->
-                                        if (ImageHelper.saveCleanJpegToGallery(context, img.dataUrl, img.proofId) != null) {
-                                            savedCount++
-                                        }
-                                    }
-                                    Toast.makeText(
-                                        context,
-                                        "Saved $savedCount photo${if (savedCount == 1) "" else "s"} to Pictures/Sahfee",
-                                        Toast.LENGTH_LONG,
-                                    ).show()
-                                },
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(12.dp),
-                            ) {
-                                Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Save to Gallery", fontSize = 12.sp)
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    cm.setPrimaryClip(ClipData.newPlainText("Sahfee Link", res.proofUrl))
-                                    Toast.makeText(context, "Verification link copied", Toast.LENGTH_SHORT).show()
-                                },
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(12.dp),
-                            ) {
-                                Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Copy Link", fontSize = 12.sp)
-                            }
                         }
                     }
                 }
@@ -661,11 +613,10 @@ private fun SahfeeHomeScreen(vault: ProofVaultStore) {
         )
     }
 
-    // Settings + Hash-Only Mode + HKDF Vault Backup/Restore + Cascading Delete All My Data
+    // Settings + Zero-Photo-Storage Guarantee + Encrypted Backup + Cascading Delete All My Data
     if (showSettings) {
         var draftHandle by remember { mutableStateOf(sellerHandle) }
         var draftUrl by remember { mutableStateOf(apiUrl) }
-        var draftHashOnly by remember { mutableStateOf(defaultPrivacyMode == "hash_only") }
         var restoreCodeInput by remember { mutableStateOf("") }
         var settingsBusy by remember { mutableStateOf(false) }
 
@@ -691,16 +642,20 @@ private fun SahfeeHomeScreen(vault: ProofVaultStore) {
                         placeholder = { Text("https://app.sahfee.tech") },
                         singleLine = true,
                     )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(SahfeeSurfaceAlt)
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Private Verification", color = SahfeeInk, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                            Text("Verify without uploading your original photos", color = SahfeeMuted, fontSize = 11.sp)
-                        }
-                        Switch(checked = draftHashOnly, onCheckedChange = { draftHashOnly = it })
+                        Text("Private by Design", color = SahfeeEmerald, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            "Sahfee never stores your photos. Only secure verification fingerprints are saved.",
+                            color = SahfeeMuted,
+                            fontSize = 11.sp,
+                        )
                     }
 
                     // Pillar 3: Encrypted Backup & Cross-Device SHF1 Recovery Code
@@ -811,10 +766,8 @@ private fun SahfeeHomeScreen(vault: ProofVaultStore) {
                     onClick = {
                         vault.sellerHandle = draftHandle
                         vault.apiBaseUrl = draftUrl
-                        vault.defaultPrivacyMode = if (draftHashOnly) "hash_only" else "standard"
                         sellerHandle = vault.sellerHandle
                         apiUrl = vault.apiBaseUrl
-                        defaultPrivacyMode = vault.defaultPrivacyMode
                         showSettings = false
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = SahfeeEmerald),
