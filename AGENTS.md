@@ -10,7 +10,7 @@
    - Never force Multi-Shot Burst Capture. Support standard Gallery multi-select (up to 8 photos via `PickMultipleVisualMedia` or Android Share Sheet `ACTION_SEND_MULTIPLE`) gated by **1 Live Anchor Shot** (`POST /api/v1/proofs/batch`).
 3. **Zero Accounts & Zero Web3 Jargon:**
    - Never expose crypto jargon ("wallet", "seed phrase", "NFT") in UI copy. Use "Recovery Code", "Encrypted Backup", "Live Anchor Shot", and "Authorized Agent".
-4. **Cascading Privacy & Hash-Only Support:**
-   - Always expose **Hash-Only Private Mode** and **Permanently Delete All My Data** (`POST /api/v1/proofs/erase`) cleanly separated from local device clearing.
-5. **Update the Living Wiki:**
-   - Before completing any feature or architectural change, update [../sahfee/docs/WIKI.md](../sahfee/docs/WIKI.md) so humans and AI agents understand both **why** and **how** Sahfee-Android operates.
+4. **Private by Design & Cascading Erasure:**
+   - Always default to zero photo storage (`privacyMode: "hash_only"`) with no user-facing privacy toggle, and expose **Permanently Delete All My Data** (`POST /api/v1/proofs/erase`) cleanly separated from local device clearing.
+5. **Update the Living Wiki Across All 5 Repos:**
+   - Before completing any feature or architectural change, update [../sahfee/docs/WIKI.md](../sahfee/docs/WIKI.md) and check whether factual copy or integration snippets need syncing in `../sahfee`, `../sahfee-ios`, `../sahfee-web`, or `../sahfee-marketplace-demo`.
