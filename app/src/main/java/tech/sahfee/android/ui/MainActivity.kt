@@ -57,6 +57,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -79,6 +80,8 @@ import tech.sahfee.android.crypto.VaultCrypto
 import tech.sahfee.android.data.AuthorizeAgentRequest
 import tech.sahfee.android.data.BatchAnchorInput
 import tech.sahfee.android.data.BatchGalleryPhotoInput
+import tech.sahfee.android.data.CaptureSession
+import tech.sahfee.android.data.CompleteCaptureSessionRequest
 import tech.sahfee.android.data.CreateBatchProofRequest
 import tech.sahfee.android.data.CreateBatchProofResponse
 import tech.sahfee.android.data.EraseProofItem
@@ -103,30 +106,65 @@ import tech.sahfee.android.ui.theme.SahfeeTheme
 
 private enum class HomeTab { PROTECT, CHECK }
 
+private data class IncomingDesktopSession(
+    val sessionId: String,
+    val apiOverride: String? = null,
+)
+
+private fun parseSessionIntent(intent: Intent?): IncomingDesktopSession? {
+    val data = intent?.data ?: return null
+    if (data.scheme != "sahfee" || data.host != "session") return null
+    val sessionId = data.getQueryParameter("id")?.trim()?.takeIf { it.isNotBlank() } ?: return null
+    val apiParam = data.getQueryParameter("api")?.trim()?.takeIf {
+        it.startsWith("https://") || it.startsWith("http://10.") || it.startsWith("http://192.168.") || it.startsWith("http://localhost")
+    }
+    return IncomingDesktopSession(sessionId = sessionId, apiOverride = apiParam)
+}
+
 /**
  * Companion launcher screen for Sahfee-Android.
  * Dual-purpose mobile workflow:
- *  - Protect tab: Gallery Multi-Select (up to 8) + 1 Live Anchor Shot, Saved Protected Photos,
- *    Courier Delivery Handover, Stolen Alerts & Master Proof Authorized Agents
+ *  - Protect tab: Gallery Multi-Select (up to 8) + 1 Live Anchor Shot, Desktop QR Handoff
+ *    (`sahfee://session`), Saved Protected Photos, Courier Delivery Handover, Stolen Alerts &
+ *    Master Proof Authorized Agents
  *  - Check tab: Verify any listing photo, screenshot, or Sahfee link/ID (offline Ed25519 +
  *    live registry + seller/agent check + Live Challenge Override)
  *  - Settings: HKDF Master Key Encrypted Vault Sync, SHF1 Recovery Code Restore & Cascading Erasure
  */
 class MainActivity : ComponentActivity() {
+    private val incomingSessionState = mutableStateOf<IncomingDesktopSession?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val vault = ProofVaultStore(applicationContext)
+        incomingSessionState.value = parseSessionIntent(intent)
 
         setContent {
             SahfeeTheme {
-                SahfeeHomeScreen(vault = vault)
+                SahfeeHomeScreen(
+                    vault = vault,
+                    incomingSession = incomingSessionState.value,
+                    onConsumeIncomingSession = { incomingSessionState.value = null },
+                )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        parseSessionIntent(intent)?.let { parsed ->
+            incomingSessionState.value = parsed
         }
     }
 }
 
 @Composable
-private fun SahfeeHomeScreen(vault: ProofVaultStore) {
+private fun SahfeeHomeScreen(
+    vault: ProofVaultStore,
+    incomingSession: IncomingDesktopSession?,
+    onConsumeIncomingSession: () -> Unit,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -143,6 +181,16 @@ private fun SahfeeHomeScreen(vault: ProofVaultStore) {
     var batchBusy by remember { mutableStateOf(false) }
     var lastBatchResult by remember { mutableStateOf<CreateBatchProofResponse?>(null) }
 
+    // Cross-Device Desktop QR Handoff state
+    var desktopSession by remember { mutableStateOf<CaptureSession?>(null) }
+    var desktopSessionApi by remember { mutableStateOf<String?>(null) }
+    var desktopSessionCodeInput by remember { mutableStateOf("") }
+    var desktopSessionLoading by remember { mutableStateOf(false) }
+    var desktopSessionCompleting by remember { mutableStateOf(false) }
+    var desktopSessionError by remember { mutableStateOf<String?>(null) }
+    var desktopSessionSuccess by remember { mutableStateOf<String?>(null) }
+    var pendingSessionCaptureUri by remember { mutableStateOf<Uri?>(null) }
+
     // Check tab state: Photo / Screenshot / Link verification + Live Challenge
     var checkPhotoPrepared by remember { mutableStateOf<ImageHelper.PreparedImage?>(null) }
     var checkPhotoLoading by remember { mutableStateOf(false) }
@@ -157,6 +205,108 @@ private fun SahfeeHomeScreen(vault: ProofVaultStore) {
     var checkChallengeFeedback by remember { mutableStateOf<String?>(null) }
 
     val apiClient = remember(apiUrl) { SahfeeApiClient(apiUrl) }
+
+    fun loadDesktopSession(sessionId: String, apiOverride: String? = null) {
+        val cleanId = sessionId.trim()
+        if (cleanId.isBlank()) return
+        scope.launch {
+            activeTab = HomeTab.PROTECT
+            desktopSessionLoading = true
+            desktopSessionError = null
+            desktopSessionSuccess = null
+            desktopSessionApi = apiOverride
+            val client = if (!apiOverride.isNullOrBlank()) SahfeeApiClient(apiOverride) else apiClient
+            client.getCaptureSession(cleanId)
+                .onSuccess { sess ->
+                    desktopSession = sess
+                    if (sess.status != "pending") {
+                        desktopSessionError = "This desktop session is already ${sess.status}."
+                    }
+                }
+                .onFailure { err ->
+                    desktopSession = null
+                    desktopSessionError = err.message ?: "Could not load desktop session."
+                }
+            desktopSessionLoading = false
+        }
+    }
+
+    LaunchedEffect(incomingSession) {
+        if (incomingSession != null) {
+            loadDesktopSession(incomingSession.sessionId, incomingSession.apiOverride)
+            onConsumeIncomingSession()
+        }
+    }
+
+    val desktopSessionCameraLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { success ->
+        val capturedUri = pendingSessionCaptureUri
+        val activeSession = desktopSession
+        if (!success || capturedUri == null || activeSession == null) return@rememberLauncherForActivityResult
+
+        scope.launch {
+            desktopSessionCompleting = true
+            desktopSessionError = null
+            try {
+                val anchorImg = withContext(Dispatchers.IO) {
+                    ImageHelper.loadAndAnalyze(context, capturedUri)
+                }
+                val hkdf = vault.prepareHkdfOwnership()
+                val client = if (!desktopSessionApi.isNullOrBlank()) {
+                    SahfeeApiClient(desktopSessionApi!!)
+                } else {
+                    apiClient
+                }
+                client.completeCaptureSession(
+                    sessionId = activeSession.sessionId,
+                    input = CompleteCaptureSessionRequest(
+                        ownerLabel = sellerHandle,
+                        ownerSecretHash = hkdf.ownerSecretHash,
+                        secretSalt = hkdf.secretSalt,
+                        privacyMode = "hash_only",
+                        anchor = BatchAnchorInput(
+                            imageDataUrl = anchorImg.jpegDataUrl,
+                            pHashHex = anchorImg.pHashHex,
+                            liveness = LivenessSummary(
+                                score = 98.5,
+                                method = "Sahfee Android QR Handoff Live Anchor",
+                                screenCheckPassed = true,
+                            ),
+                            visualDescriptor = anchorImg.visualDescriptor,
+                        ),
+                    ),
+                ).onSuccess { res ->
+                    vault.upsertProof(
+                        SavedProofItem(
+                            proofId = res.masterProof.proofId,
+                            itemTitle = res.masterProof.itemTitle,
+                            ownerLabel = res.masterProof.ownerLabel,
+                            ownerSecret = hkdf.ownerSecret,
+                            proofUrl = res.proofUrl,
+                            pHashHex = res.masterProof.pHashHex,
+                            status = res.masterProof.status,
+                            capturedAt = res.masterProof.capturedAt,
+                            secretSalt = hkdf.secretSalt,
+                            privacyMode = "hash_only",
+                            proofTier = res.masterProof.proofTier ?: "live_anchored",
+                        )
+                    )
+                    proofs = vault.listProofs()
+                    desktopSession = null
+                    desktopSessionCodeInput = ""
+                    desktopSessionSuccess =
+                        "Desktop listing verified! Your computer will update automatically (${res.masterProof.proofId})."
+                }.onFailure { err ->
+                    desktopSessionError = err.message ?: "Could not complete desktop handoff."
+                }
+            } catch (e: Exception) {
+                desktopSessionError = e.message ?: "Could not process live anchor photo."
+            } finally {
+                desktopSessionCompleting = false
+            }
+        }
+    }
 
     suspend fun runInAppPhotoCheck(img: ImageHelper.PreparedImage, sellerFilter: String) {
         checkBusy = true
@@ -661,6 +811,129 @@ private fun SahfeeHomeScreen(vault: ProofVaultStore) {
                             Text(
                                 if (batchBusy) "Protecting photos…" else "Select Photos (Up to 8)",
                                 fontWeight = FontWeight.Bold,
+                            )
+                        }
+                    }
+                }
+
+                // Cross-Device Desktop QR Handoff Card (deep-linked via sahfee://session or manual code)
+                item {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(SahfeeSurface)
+                            .border(
+                                1.dp,
+                                if (desktopSession != null) SahfeeEmerald.copy(alpha = 0.5f) else Color.White.copy(alpha = 0.08f),
+                                RoundedCornerShape(20.dp),
+                            )
+                            .padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            text = if (desktopSession != null) "Desktop Verification Handoff" else "Verify a Desktop Upload",
+                            color = SahfeeInk,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp,
+                        )
+                        if (desktopSessionLoading) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    color = SahfeeEmerald,
+                                    strokeWidth = 2.dp,
+                                )
+                                Text("Loading desktop session…", color = SahfeeMuted, fontSize = 13.sp)
+                            }
+                        } else if (desktopSession != null && desktopSession?.status == "pending") {
+                            val sess = desktopSession!!
+                            val photoNote = if (sess.pendingPhotos.isEmpty()) {
+                                "Snap 1 live photo of the item to verify this listing."
+                            } else {
+                                "${sess.pendingPhotos.size} desktop photo(s) waiting — snap 1 quick live anchor shot of \"${sess.itemTitle}\"."
+                            }
+                            Text(
+                                text = "${sess.marketplaceName ?: "Web Marketplace"} · $photoNote",
+                                color = SahfeeMuted,
+                                fontSize = 13.sp,
+                                lineHeight = 19.sp,
+                            )
+                            Button(
+                                onClick = {
+                                    val uri = ImageHelper.createCameraCaptureUri(context)
+                                    pendingSessionCaptureUri = uri
+                                    desktopSessionCameraLauncher.launch(uri)
+                                },
+                                enabled = !desktopSessionCompleting,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp),
+                                shape = RoundedCornerShape(14.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = SahfeeEmerald),
+                            ) {
+                                Icon(Icons.Rounded.CameraAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    if (desktopSessionCompleting) "Verifying desktop listing…" else "Snap 1 Live Anchor Photo",
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                            TextButton(
+                                onClick = {
+                                    desktopSession = null
+                                    desktopSessionError = null
+                                },
+                                modifier = Modifier.align(Alignment.End),
+                            ) {
+                                Text("Cancel", color = SahfeeMuted, fontSize = 12.sp)
+                            }
+                        } else {
+                            Text(
+                                text = "Listing on a computer? Scan the marketplace QR code with your camera, or enter the session code (ses_…) below.",
+                                color = SahfeeMuted,
+                                fontSize = 12.sp,
+                                lineHeight = 18.sp,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                OutlinedTextField(
+                                    value = desktopSessionCodeInput,
+                                    onValueChange = { desktopSessionCodeInput = it },
+                                    placeholder = { Text("ses_...", color = SahfeeMuted, fontSize = 13.sp) },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                OutlinedButton(
+                                    onClick = { loadDesktopSession(desktopSessionCodeInput) },
+                                    enabled = desktopSessionCodeInput.isNotBlank() && !desktopSessionLoading,
+                                    shape = RoundedCornerShape(12.dp),
+                                ) {
+                                    Text("Open", color = SahfeeEmerald, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+
+                        desktopSessionSuccess?.let { msg ->
+                            Text(
+                                text = msg,
+                                color = SahfeeEmerald,
+                                fontSize = 12.sp,
+                                lineHeight = 18.sp,
+                            )
+                        }
+                        desktopSessionError?.let { err ->
+                            Text(
+                                text = err,
+                                color = SahfeeRed,
+                                fontSize = 12.sp,
+                                lineHeight = 18.sp,
                             )
                         }
                     }

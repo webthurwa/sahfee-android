@@ -12,14 +12,24 @@
         android:theme="@style/Theme.Sahfee"
         android:usesCleartextTraffic="true">
 
-        <!-- Main companion app: saved protected photos, courier/QR handover, settings -->
+        <!-- Main companion app: saved protected photos, desktop QR handoff, courier/QR handover, settings -->
         <activity
             android:name=".ui.MainActivity"
             android:exported="true"
+            android:launchMode="singleTop"
             android:theme="@style/Theme.Sahfee">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- Cross-Device Desktop-to-Mobile QR Handoff (sahfee://session?id=ses_...&api=...) -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:host="session"
+                    android:scheme="sahfee" />
             </intent-filter>
         </activity>
 

@@ -272,6 +272,38 @@ class SahfeeApiClient(baseUrl: String) {
             }
         }
 
+    suspend fun getCaptureSession(sessionId: String): Result<CaptureSession> =
+        executeRequest("getCaptureSession") {
+            val req = Request.Builder()
+                .url("$cleanBaseUrl/api/v1/sessions/$sessionId")
+                .get()
+                .build()
+            client.newCall(req).execute().use { res ->
+                val body = res.body?.string().orEmpty()
+                if (!res.isSuccessful) {
+                    throw IOException(extractError(body, "Desktop session not found or expired (HTTP ${res.code})"))
+                }
+                json.decodeFromString<CaptureSessionWrapperResponse>(body).session
+            }
+        }
+
+    suspend fun completeCaptureSession(
+        sessionId: String,
+        input: CompleteCaptureSessionRequest,
+    ): Result<CompleteCaptureSessionResponse> = executeRequest("completeCaptureSession") {
+        val req = Request.Builder()
+            .url("$cleanBaseUrl/api/v1/sessions/$sessionId/complete")
+            .post(json.encodeToString(input).toRequestBody(jsonMediaType))
+            .build()
+        client.newCall(req).execute().use { res ->
+            val body = res.body?.string().orEmpty()
+            if (!res.isSuccessful) {
+                throw IOException(extractError(body, "Could not complete desktop handoff (HTTP ${res.code})"))
+            }
+            json.decodeFromString<CompleteCaptureSessionResponse>(body)
+        }
+    }
+
     private suspend fun <T> executeRequest(
         action: String,
         block: () -> T,

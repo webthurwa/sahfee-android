@@ -405,3 +405,51 @@ data class SavedProofItem(
     val activeClaimUrl: String? = null,
     val authorizedAgents: List<AuthorizedAgent> = emptyList(),
 )
+
+// Cross-Device Desktop-to-Mobile QR Handoff Capture Sessions
+@Serializable
+data class CaptureSessionPendingPhoto(
+    val pHashHex: String,
+    val sha256: String? = null,
+    val label: String? = null,
+)
+
+@Serializable
+data class CaptureSession(
+    val sessionId: String,
+    val itemTitle: String,
+    val ownerLabel: String,
+    val marketplaceName: String? = null,
+    val pendingPhotos: List<CaptureSessionPendingPhoto> = emptyList(),
+    val status: String = "pending",
+    val createdAt: String = "",
+    val expiresAt: String = "",
+    val completedAt: String? = null,
+    val masterProofId: String? = null,
+    val proofUrl: String? = null,
+    val masterProof: PublicProofRecord? = null,
+)
+
+@Serializable
+data class CaptureSessionWrapperResponse(
+    val session: CaptureSession,
+)
+
+@Serializable
+data class CompleteCaptureSessionRequest(
+    val anchor: BatchAnchorInput,
+    val ownerLabel: String? = null,
+    val ownerSecretHash: String? = null,
+    val secretSalt: String? = null,
+    val privacyMode: String = "hash_only",
+)
+
+@Serializable
+data class CompleteCaptureSessionResponse(
+    val session: CaptureSession,
+    val masterProof: PublicProofRecord,
+    val attachedProofs: List<PublicProofRecord> = emptyList(),
+    val ownerSecret: String? = null,
+    val proofUrl: String,
+    val selfVerifyingImageDataUrl: String,
+)
