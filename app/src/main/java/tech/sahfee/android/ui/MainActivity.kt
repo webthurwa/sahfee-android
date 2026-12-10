@@ -12,6 +12,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -33,10 +34,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.Group
+import androidx.compose.material.icons.rounded.ImageSearch
 import androidx.compose.material.icons.rounded.LocalShipping
 import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shield
@@ -44,6 +48,7 @@ import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
@@ -61,6 +66,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -82,6 +89,7 @@ import tech.sahfee.android.data.ProofVaultStore
 import tech.sahfee.android.data.SahfeeApiClient
 import tech.sahfee.android.data.SavedProofItem
 import tech.sahfee.android.data.TransferRequest
+import tech.sahfee.android.data.VerifyResult
 import tech.sahfee.android.ui.theme.SahfeeAmber
 import tech.sahfee.android.ui.theme.SahfeeBg
 import tech.sahfee.android.ui.theme.SahfeeEmerald
@@ -93,13 +101,16 @@ import tech.sahfee.android.ui.theme.SahfeeSurface
 import tech.sahfee.android.ui.theme.SahfeeSurfaceAlt
 import tech.sahfee.android.ui.theme.SahfeeTheme
 
+private enum class HomeTab { PROTECT, CHECK }
+
 /**
  * Companion launcher screen for Sahfee-Android.
- * Supports:
- *  - Gallery Multi-Select (up to 8) + 1 Live Anchor Shot
- *  - Cascading "Delete All My Data" & Hash-Only Private Mode
- *  - HKDF Master Key Encrypted Vault Sync & SHF1 Recovery Code Restore
- *  - Courier Delivery Handover, Stolen Alerts & Master Proof Authorized Agents
+ * Dual-purpose mobile workflow:
+ *  - Protect tab: Gallery Multi-Select (up to 8) + 1 Live Anchor Shot, Saved Protected Photos,
+ *    Courier Delivery Handover, Stolen Alerts & Master Proof Authorized Agents
+ *  - Check tab: Verify any listing photo, screenshot, or Sahfee link/ID (offline Ed25519 +
+ *    live registry + seller/agent check + Live Challenge Override)
+ *  - Settings: HKDF Master Key Encrypted Vault Sync, SHF1 Recovery Code Restore & Cascading Erasure
  */
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -119,19 +130,127 @@ private fun SahfeeHomeScreen(vault: ProofVaultStore) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
+    var activeTab by remember { mutableStateOf(HomeTab.PROTECT) }
     var apiUrl by remember { mutableStateOf(vault.apiBaseUrl) }
     var sellerHandle by remember { mutableStateOf(vault.sellerHandle) }
     var proofs by remember { mutableStateOf(vault.listProofs()) }
     var showSettings by remember { mutableStateOf(false) }
     var agentModalItem by remember { mutableStateOf<SavedProofItem?>(null) }
 
-    // Pillar 1: Gallery Multi-Select + 1 Live Anchor Shot state
+    // Protect tab state: Gallery Multi-Select + 1 Live Anchor Shot
     var pendingGalleryUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
     var pendingAnchorUri by remember { mutableStateOf<Uri?>(null) }
     var batchBusy by remember { mutableStateOf(false) }
     var lastBatchResult by remember { mutableStateOf<CreateBatchProofResponse?>(null) }
 
+    // Check tab state: Photo / Screenshot / Link verification + Live Challenge
+    var checkPhotoPrepared by remember { mutableStateOf<ImageHelper.PreparedImage?>(null) }
+    var checkPhotoLoading by remember { mutableStateOf(false) }
+    var checkQueryInput by remember { mutableStateOf("") }
+    var checkSellerInput by remember { mutableStateOf("") }
+    var checkBusy by remember { mutableStateOf(false) }
+    var checkOfflineValid by remember { mutableStateOf<Boolean?>(null) }
+    var checkVerifyResult by remember { mutableStateOf<VerifyResult?>(null) }
+    var checkError by remember { mutableStateOf<String?>(null) }
+    var checkChallengeTargetId by remember { mutableStateOf<String?>(null) }
+    var checkChallengeCaptureUri by remember { mutableStateOf<Uri?>(null) }
+    var checkChallengeFeedback by remember { mutableStateOf<String?>(null) }
+
     val apiClient = remember(apiUrl) { SahfeeApiClient(apiUrl) }
+
+    suspend fun runInAppPhotoCheck(img: ImageHelper.PreparedImage, sellerFilter: String) {
+        checkBusy = true
+        checkError = null
+        try {
+            val outcome = VerificationRunner.checkPhoto(
+                img = img,
+                claimedSeller = sellerFilter,
+                apiClient = apiClient,
+                vault = vault,
+            )
+            checkOfflineValid = outcome.offlineVerifiedValid
+            checkVerifyResult = outcome.verifyResult
+            checkError = outcome.error
+        } finally {
+            checkBusy = false
+        }
+    }
+
+    suspend fun runInAppQueryCheck(query: String, sellerFilter: String) {
+        checkBusy = true
+        checkError = null
+        checkOfflineValid = null
+        try {
+            val outcome = VerificationRunner.checkQuery(
+                query = query,
+                claimedSeller = sellerFilter,
+                apiClient = apiClient,
+            )
+            checkVerifyResult = outcome.verifyResult
+            checkError = outcome.error
+        } finally {
+            checkBusy = false
+        }
+    }
+
+    val singleVerifyPhotoLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            checkPhotoLoading = true
+            checkError = null
+            checkVerifyResult = null
+            checkOfflineValid = null
+            checkChallengeFeedback = null
+            checkQueryInput = ""
+            try {
+                val analyzed = withContext(Dispatchers.IO) {
+                    ImageHelper.loadAndAnalyze(context, uri)
+                }
+                checkPhotoPrepared = analyzed
+                checkPhotoLoading = false
+                runInAppPhotoCheck(analyzed, checkSellerInput)
+            } catch (e: Exception) {
+                checkPhotoLoading = false
+                checkPhotoPrepared = null
+                checkError = e.message ?: "Could not read selected photo."
+            }
+        }
+    }
+
+    val challengeCameraLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { success ->
+        val capturedUri = checkChallengeCaptureUri
+        val targetId = checkChallengeTargetId
+        checkChallengeTargetId = null
+        if (!success || capturedUri == null || targetId == null) return@rememberLauncherForActivityResult
+
+        scope.launch {
+            checkBusy = true
+            checkChallengeFeedback = null
+            VerificationRunner.submitLiveChallenge(
+                context = context,
+                capturedUri = capturedUri,
+                targetProofId = targetId,
+                apiClient = apiClient,
+                vault = vault,
+            ).onSuccess { sub ->
+                proofs = vault.listProofs()
+                checkChallengeFeedback = "Proof flagged Disputed! Your live counter-proof (${sub.challengerProof.proofId}) is now in your Protected Photos."
+                val img = checkPhotoPrepared
+                if (img != null) {
+                    runInAppPhotoCheck(img, checkSellerInput)
+                } else if (checkQueryInput.isNotBlank()) {
+                    runInAppQueryCheck(checkQueryInput, checkSellerInput)
+                }
+            }.onFailure { err ->
+                checkError = err.message ?: "Live Challenge failed."
+            }
+            checkBusy = false
+        }
+    }
 
     val anchorCameraLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicture()
@@ -270,234 +389,464 @@ private fun SahfeeHomeScreen(vault: ProofVaultStore) {
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             item {
-                Column(
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(SahfeeSurface)
-                        .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(20.dp))
-                        .padding(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(SahfeeSurfaceAlt)
+                        .padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Text(
-                        "Verify Listing Photos",
-                        color = SahfeeInk,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 16.sp,
+                    ModePill(
+                        label = "Protect Photos",
+                        selected = activeTab == HomeTab.PROTECT,
+                        modifier = Modifier.weight(1f),
+                        onClick = { activeTab = HomeTab.PROTECT },
                     )
-                    Text(
-                        "Pick up to 8 photos from your Gallery, then take 1 quick live photo of the item. No watermarks—Sahfee never stores your photos.",
-                        color = SahfeeMuted,
-                        fontSize = 13.sp,
-                        lineHeight = 19.sp,
+                    ModePill(
+                        label = "Check Photo",
+                        selected = activeTab == HomeTab.CHECK,
+                        modifier = Modifier.weight(1f),
+                        onClick = { activeTab = HomeTab.CHECK },
                     )
-                    Button(
-                        onClick = {
-                            multiGalleryLauncher.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                            )
-                        },
-                        enabled = !batchBusy,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp),
-                        shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = SahfeeEmerald),
-                    ) {
-                        Icon(
-                            if (batchBusy) Icons.Rounded.CameraAlt else Icons.Rounded.PhotoLibrary,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            if (batchBusy) "Verifying photos…" else "Select Photos (Up to 8)",
-                            fontWeight = FontWeight.Bold,
-                        )
-                    }
                 }
             }
 
-            lastBatchResult?.let { res ->
+            if (activeTab == HomeTab.CHECK) {
                 item {
-                    val count = res.selfVerifyingImages.size.coerceAtLeast(1)
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(20.dp))
-                            .background(SahfeeEmerald.copy(alpha = 0.12f))
-                            .border(1.dp, SahfeeEmerald.copy(alpha = 0.4f), RoundedCornerShape(20.dp))
-                            .padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                            .background(SahfeeSurface)
+                            .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(20.dp))
+                            .padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(
-                                    Icons.Rounded.CheckCircle,
-                                    contentDescription = null,
-                                    tint = SahfeeEmerald,
-                                    modifier = Modifier.size(20.dp),
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    if (count == 1) "Photo Verified" else "$count Photos Verified",
-                                    color = SahfeeInk,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 15.sp,
-                                )
-                            }
-                            TextButton(onClick = { lastBatchResult = null }) {
-                                Text("Done", color = SahfeeMuted, fontSize = 12.sp)
-                            }
-                        }
                         Text(
-                            text = "Protected for ${res.masterProof.ownerLabel} with no watermarks. Sahfee did not store your photos.",
-                            color = SahfeeInk.copy(alpha = 0.9f),
-                            fontSize = 12.sp,
-                            lineHeight = 18.sp,
+                            "Check a Photo or Link",
+                            color = SahfeeInk,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 16.sp,
                         )
+                        Text(
+                            "Pick any listing photo or screenshot from your phone—or paste a Sahfee link—to verify authenticity, ownership, and stolen alerts.",
+                            color = SahfeeMuted,
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp,
+                        )
+
                         Button(
                             onClick = {
-                                runCatching {
-                                    val shareIntent = ImageHelper.buildShareVerifiedPhotosIntent(
-                                        context = context,
-                                        images = res.selfVerifyingImages.map { it.proofId to it.dataUrl },
-                                        proofUrl = res.proofUrl,
-                                    )
-                                    context.startActivity(
-                                        Intent.createChooser(shareIntent, "Share verified photos")
-                                    )
-                                }.onFailure {
-                                    Toast.makeText(context, "Could not open share sheet", Toast.LENGTH_SHORT).show()
-                                }
+                                singleVerifyPhotoLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
                             },
+                            enabled = !checkBusy && !checkPhotoLoading,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(46.dp),
-                            shape = RoundedCornerShape(12.dp),
+                                .height(48.dp),
+                            shape = RoundedCornerShape(14.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = SahfeeEmerald),
                         ) {
-                            Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(17.dp))
+                            Icon(Icons.Rounded.ImageSearch, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                if (count == 1) "Share Verified Photo" else "Share Verified Photos",
+                                text = if (checkPhotoPrepared == null) "Pick Photo or Screenshot" else "Pick Different Photo",
                                 fontWeight = FontWeight.Bold,
                             )
                         }
+
+                        if (checkPhotoLoading) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 8.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    color = SahfeeEmerald,
+                                    strokeWidth = 2.dp,
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Text("Preparing photo…", color = SahfeeMuted, fontSize = 13.sp)
+                            }
+                        }
+
+                        checkPhotoPrepared?.let { img ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(SahfeeSurfaceAlt)
+                                    .padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Image(
+                                    bitmap = img.previewBitmap.asImageBitmap(),
+                                    contentDescription = "Selected photo preview",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .size(64.dp)
+                                        .clip(RoundedCornerShape(12.dp)),
+                                )
+                                Spacer(Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (img.embeddedProof != null) "Sahfee verification found" else "Photo selected",
+                                        color = SahfeeInk,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 13.sp,
+                                    )
+                                    Text(
+                                        text = if (img.embeddedProof != null) {
+                                            "Embedded authenticity record detected"
+                                        } else {
+                                            "Ready to verify authenticity and ownership"
+                                        },
+                                        color = SahfeeMuted,
+                                        fontSize = 11.sp,
+                                    )
+                                }
+                                IconButton(
+                                    onClick = {
+                                        checkPhotoPrepared = null
+                                        checkVerifyResult = null
+                                        checkOfflineValid = null
+                                        checkError = null
+                                        checkChallengeFeedback = null
+                                    }
+                                ) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "Clear photo", tint = SahfeeMuted)
+                                }
+                            }
+                        }
+
+                        if (checkPhotoPrepared == null) {
+                            OutlinedTextField(
+                                value = checkQueryInput,
+                                onValueChange = { checkQueryInput = it },
+                                label = { Text("Or paste a Sahfee link or proof ID") },
+                                placeholder = { Text("https://app.sahfee.tech/p/...") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+
+                        OutlinedTextField(
+                            value = checkSellerInput,
+                            onValueChange = { checkSellerInput = it },
+                            label = { Text("Seller username (optional)") },
+                            placeholder = { Text("e.g. @quick_deals_99") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+
+                        if (checkPhotoPrepared != null || checkQueryInput.isNotBlank()) {
+                            OutlinedButton(
+                                onClick = {
+                                    scope.launch {
+                                        val img = checkPhotoPrepared
+                                        if (img != null) {
+                                            runInAppPhotoCheck(img, checkSellerInput)
+                                        } else {
+                                            runInAppQueryCheck(checkQueryInput, checkSellerInput)
+                                        }
+                                    }
+                                },
+                                enabled = !checkBusy && !checkPhotoLoading,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(46.dp),
+                                shape = RoundedCornerShape(14.dp),
+                            ) {
+                                Icon(Icons.Rounded.Search, contentDescription = null, tint = SahfeeEmerald, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    text = when {
+                                        checkPhotoPrepared != null && checkVerifyResult != null -> "Re-check Photo"
+                                        checkPhotoPrepared != null -> "Check Photo Now"
+                                        else -> "Check Link or ID"
+                                    },
+                                    color = SahfeeInk,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                        }
+
+                        VerificationOutcomeSection(
+                            checking = checkBusy,
+                            offlineVerifiedValid = checkOfflineValid,
+                            verifyResult = checkVerifyResult,
+                            checkError = checkError,
+                            challengeFeedback = checkChallengeFeedback,
+                            onStartLiveChallenge = { proofId ->
+                                checkChallengeTargetId = proofId
+                                val uri = ImageHelper.createCameraCaptureUri(context)
+                                checkChallengeCaptureUri = uri
+                                challengeCameraLauncher.launch(uri)
+                            },
+                        )
                     }
                 }
-            }
 
-            item {
-                Text(
-                    "Your Protected Photos (${proofs.size})",
-                    color = SahfeeInk,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 15.sp,
-                )
-            }
-
-            if (proofs.isEmpty()) {
                 item {
-                    Box(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(18.dp))
                             .background(SahfeeSurface)
                             .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(18.dp))
-                            .padding(24.dp),
-                        contentAlignment = Alignment.Center,
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Text(
-                            "No protected photos yet.\nSelect up to 8 photos above or share photos from your Gallery to Sahfee.",
-                            color = SahfeeMuted,
+                            "Tip: Check straight from other apps",
+                            color = SahfeeInk,
+                            fontWeight = FontWeight.SemiBold,
                             fontSize = 13.sp,
-                            lineHeight = 20.sp,
+                        )
+                        Text(
+                            "Viewing a listing in WhatsApp, Gallery, or Chrome? Tap Share → Check with Sahfee to verify a photo without leaving the app.",
+                            color = SahfeeMuted,
+                            fontSize = 12.sp,
+                            lineHeight = 18.sp,
                         )
                     }
                 }
             } else {
-                items(proofs, key = { it.proofId }) { item ->
-                    ProofVaultCard(
-                        item = item,
-                        onStartCourierDelivery = {
-                            scope.launch {
-                                apiClient.createTransfer(
-                                    proofId = item.proofId,
-                                    input = TransferRequest(
-                                        ownerSecret = item.ownerSecret,
-                                        mode = "delivery",
-                                        requirePin = true,
-                                        carrierName = "Courier Delivery",
-                                    ),
-                                ).onSuccess { res ->
-                                    val updated = item.copy(
-                                        status = res.proof?.status ?: "in_transit",
-                                        activeClaimToken = res.claim.token,
-                                        activeDeliveryPin = res.deliveryPin,
-                                        activeClaimUrl = res.claimUrl,
+                item {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(SahfeeSurface)
+                            .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(20.dp))
+                            .padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            "Protect Listing Photos",
+                            color = SahfeeInk,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 16.sp,
+                        )
+                        Text(
+                            "Pick up to 8 photos from your Gallery, then take 1 quick live photo of the item. No watermarks—Sahfee never stores your photos.",
+                            color = SahfeeMuted,
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp,
+                        )
+                        Button(
+                            onClick = {
+                                multiGalleryLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
+                            },
+                            enabled = !batchBusy,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = SahfeeEmerald),
+                        ) {
+                            Icon(
+                                if (batchBusy) Icons.Rounded.CameraAlt else Icons.Rounded.PhotoLibrary,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                if (batchBusy) "Protecting photos…" else "Select Photos (Up to 8)",
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                    }
+                }
+
+                lastBatchResult?.let { res ->
+                    item {
+                        val count = res.selfVerifyingImages.size.coerceAtLeast(1)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(20.dp))
+                                .background(SahfeeEmerald.copy(alpha = 0.12f))
+                                .border(1.dp, SahfeeEmerald.copy(alpha = 0.4f), RoundedCornerShape(20.dp))
+                                .padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        Icons.Rounded.CheckCircle,
+                                        contentDescription = null,
+                                        tint = SahfeeEmerald,
+                                        modifier = Modifier.size(20.dp),
                                     )
-                                    vault.upsertProof(updated)
-                                    proofs = vault.listProofs()
-                                    Toast.makeText(
-                                        context,
-                                        "Locked In Transit! Buyer PIN: ${res.deliveryPin}",
-                                        Toast.LENGTH_LONG,
-                                    ).show()
-                                }.onFailure { err ->
-                                    Toast.makeText(context, err.message ?: "Failed", Toast.LENGTH_SHORT).show()
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        if (count == 1) "Photo Protected" else "$count Photos Protected",
+                                        color = SahfeeInk,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 15.sp,
+                                    )
+                                }
+                                TextButton(onClick = { lastBatchResult = null }) {
+                                    Text("Done", color = SahfeeMuted, fontSize = 12.sp)
                                 }
                             }
-                        },
-                        onManageAgents = { agentModalItem = item },
-                        onShareBuyerPin = { pin, claimUrl ->
-                            val share = Intent(Intent.ACTION_SEND).apply {
-                                type = "text/plain"
-                                putExtra(
-                                    Intent.EXTRA_TEXT,
-                                    "Your private Sahfee Delivery PIN is $pin. Only share this with the courier after inspecting the item. Handover link: $claimUrl",
+                            Text(
+                                text = "Protected for ${res.masterProof.ownerLabel} with no watermarks. Sahfee did not store your photos.",
+                                color = SahfeeInk.copy(alpha = 0.9f),
+                                fontSize = 12.sp,
+                                lineHeight = 18.sp,
+                            )
+                            Button(
+                                onClick = {
+                                    runCatching {
+                                        val shareIntent = ImageHelper.buildShareVerifiedPhotosIntent(
+                                            context = context,
+                                            images = res.selfVerifyingImages.map { it.proofId to it.dataUrl },
+                                            proofUrl = res.proofUrl,
+                                        )
+                                        context.startActivity(
+                                            Intent.createChooser(shareIntent, "Share verified photos")
+                                        )
+                                    }.onFailure {
+                                        Toast.makeText(context, "Could not open share sheet", Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(46.dp),
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = SahfeeEmerald),
+                            ) {
+                                Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(17.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    if (count == 1) "Share Verified Photo" else "Share Verified Photos",
+                                    fontWeight = FontWeight.Bold,
                                 )
                             }
-                            context.startActivity(Intent.createChooser(share, "Send PIN privately to buyer"))
-                        },
-                        onCancelDelivery = { token ->
-                            scope.launch {
-                                apiClient.cancelTransfer(token, item.ownerSecret)
-                                    .onSuccess { updatedProof ->
+                        }
+                    }
+                }
+
+                item {
+                    Text(
+                        "Your Protected Photos (${proofs.size})",
+                        color = SahfeeInk,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp,
+                    )
+                }
+
+                if (proofs.isEmpty()) {
+                    item {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(SahfeeSurface)
+                                .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(18.dp))
+                                .padding(24.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                "No protected photos yet.\nSelect up to 8 photos above or share photos from your Gallery to Sahfee.",
+                                color = SahfeeMuted,
+                                fontSize = 13.sp,
+                                lineHeight = 20.sp,
+                            )
+                        }
+                    }
+                } else {
+                    items(proofs, key = { it.proofId }) { item ->
+                        ProofVaultCard(
+                            item = item,
+                            onStartCourierDelivery = {
+                                scope.launch {
+                                    apiClient.createTransfer(
+                                        proofId = item.proofId,
+                                        input = TransferRequest(
+                                            ownerSecret = item.ownerSecret,
+                                            mode = "delivery",
+                                            requirePin = true,
+                                            carrierName = "Courier Delivery",
+                                        ),
+                                    ).onSuccess { res ->
                                         val updated = item.copy(
-                                            status = updatedProof.status,
-                                            activeClaimToken = null,
-                                            activeDeliveryPin = null,
-                                            activeClaimUrl = null,
+                                            status = res.proof?.status ?: "in_transit",
+                                            activeClaimToken = res.claim.token,
+                                            activeDeliveryPin = res.deliveryPin,
+                                            activeClaimUrl = res.claimUrl,
                                         )
                                         vault.upsertProof(updated)
                                         proofs = vault.listProofs()
-                                        Toast.makeText(context, "Delivery cancelled & unlocked", Toast.LENGTH_SHORT).show()
-                                    }
-                                    .onFailure { err ->
+                                        Toast.makeText(
+                                            context,
+                                            "Locked In Transit! Buyer PIN: ${res.deliveryPin}",
+                                            Toast.LENGTH_LONG,
+                                        ).show()
+                                    }.onFailure { err ->
                                         Toast.makeText(context, err.message ?: "Failed", Toast.LENGTH_SHORT).show()
                                     }
-                            }
-                        },
-                        onReportStolen = {
-                            scope.launch {
-                                apiClient.reportStolen(item.proofId, item.ownerSecret)
-                                    .onSuccess { updatedProof ->
-                                        val updated = item.copy(status = updatedProof.status)
-                                        vault.upsertProof(updated)
-                                        proofs = vault.listProofs()
-                                        Toast.makeText(context, "Flagged as Reported Stolen", Toast.LENGTH_SHORT).show()
-                                    }
-                                    .onFailure { err ->
-                                        Toast.makeText(context, err.message ?: "Failed", Toast.LENGTH_SHORT).show()
-                                    }
-                            }
-                        },
-                    )
+                                }
+                            },
+                            onManageAgents = { agentModalItem = item },
+                            onShareBuyerPin = { pin, claimUrl ->
+                                val share = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(
+                                        Intent.EXTRA_TEXT,
+                                        "Your private Sahfee Delivery PIN is $pin. Only share this with the courier after inspecting the item. Handover link: $claimUrl",
+                                    )
+                                }
+                                context.startActivity(Intent.createChooser(share, "Send PIN privately to buyer"))
+                            },
+                            onCancelDelivery = { token ->
+                                scope.launch {
+                                    apiClient.cancelTransfer(token, item.ownerSecret)
+                                        .onSuccess { updatedProof ->
+                                            val updated = item.copy(
+                                                status = updatedProof.status,
+                                                activeClaimToken = null,
+                                                activeDeliveryPin = null,
+                                                activeClaimUrl = null,
+                                            )
+                                            vault.upsertProof(updated)
+                                            proofs = vault.listProofs()
+                                            Toast.makeText(context, "Delivery cancelled & unlocked", Toast.LENGTH_SHORT).show()
+                                        }
+                                        .onFailure { err ->
+                                            Toast.makeText(context, err.message ?: "Failed", Toast.LENGTH_SHORT).show()
+                                        }
+                                }
+                            },
+                            onReportStolen = {
+                                scope.launch {
+                                    apiClient.reportStolen(item.proofId, item.ownerSecret)
+                                        .onSuccess { updatedProof ->
+                                            val updated = item.copy(status = updatedProof.status)
+                                            vault.upsertProof(updated)
+                                            proofs = vault.listProofs()
+                                            Toast.makeText(context, "Flagged as Reported Stolen", Toast.LENGTH_SHORT).show()
+                                        }
+                                        .onFailure { err ->
+                                            Toast.makeText(context, err.message ?: "Failed", Toast.LENGTH_SHORT).show()
+                                        }
+                                }
+                            },
+                        )
+                    }
                 }
             }
 

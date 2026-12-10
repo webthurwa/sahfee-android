@@ -15,7 +15,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -29,18 +28,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.LocalShipping
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shield
-import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -70,27 +65,21 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import tech.sahfee.android.crypto.Ed25519Verifier
 import tech.sahfee.android.data.BatchAnchorInput
 import tech.sahfee.android.data.BatchGalleryPhotoInput
 import tech.sahfee.android.data.CreateBatchProofRequest
 import tech.sahfee.android.data.CreateBatchProofResponse
-import tech.sahfee.android.data.CreateProofRequest
 import tech.sahfee.android.data.CreateProofResponse
 import tech.sahfee.android.data.ImageHelper
 import tech.sahfee.android.data.LivenessSummary
 import tech.sahfee.android.data.ProofVaultStore
 import tech.sahfee.android.data.SahfeeApiClient
 import tech.sahfee.android.data.SavedProofItem
-import tech.sahfee.android.data.SubmitChallengeRequest
-import tech.sahfee.android.data.VerifyRequest
 import tech.sahfee.android.data.VerifyResult
-import tech.sahfee.android.ui.theme.SahfeeAmber
 import tech.sahfee.android.ui.theme.SahfeeEmerald
 import tech.sahfee.android.ui.theme.SahfeeInk
 import tech.sahfee.android.ui.theme.SahfeeMuted
 import tech.sahfee.android.ui.theme.SahfeeRed
-import tech.sahfee.android.ui.theme.SahfeeSky
 import tech.sahfee.android.ui.theme.SahfeeSurface
 import tech.sahfee.android.ui.theme.SahfeeSurfaceAlt
 import tech.sahfee.android.ui.theme.SahfeeTheme
@@ -194,34 +183,15 @@ private fun ShareSheetOverlay(
         checking = true
         checkError = null
         try {
-            // 1. Offline Ed25519 check first if JPEG carries an invisible SAHFEE:v1 receipt
-            val embedded = img.embeddedProof
-            if (embedded != null) {
-                var keys = vault.getCachedKeySet()
-                var pubKey = keys?.keys?.firstOrNull { it.kid == embedded.manifest.keyId }
-                    ?: keys?.keys?.firstOrNull()
-                if (pubKey == null || (pubKey.kid != null && pubKey.kid != embedded.manifest.keyId)) {
-                    apiClient.fetchPublicKeys().onSuccess { fetched ->
-                        vault.saveCachedKeySet(fetched)
-                        keys = fetched
-                        pubKey = fetched.keys.firstOrNull { it.kid == embedded.manifest.keyId }
-                            ?: fetched.keys.firstOrNull()
-                    }
-                }
-                if (pubKey != null) {
-                    offlineVerifiedValid = Ed25519Verifier.verifyOffline(embedded, pubKey!!)
-                }
-            }
-
-            // 2. Live registry check (checks embedded receipt + 64-bit DCT pHash + stolen / in_transit state)
-            val req = VerifyRequest(
-                imageDataUrl = if (embedded != null) img.jpegDataUrl else null,
-                pHash = img.pHashHex,
-                claimedSeller = sellerFilter.trim().ifBlank { null },
+            val outcome = VerificationRunner.checkPhoto(
+                img = img,
+                claimedSeller = sellerFilter,
+                apiClient = apiClient,
+                vault = vault,
             )
-            apiClient.verify(req)
-                .onSuccess { verifyResult = it }
-                .onFailure { checkError = it.message ?: "Could not reach Sahfee server." }
+            offlineVerifiedValid = outcome.offlineVerifiedValid
+            verifyResult = outcome.verifyResult
+            checkError = outcome.error
         } finally {
             checking = false
         }
@@ -240,50 +210,19 @@ private fun ShareSheetOverlay(
             scope.launch {
                 checking = true
                 challengeFeedback = null
-                try {
-                    val liveImg = withContext(Dispatchers.IO) {
-                        ImageHelper.loadAndAnalyze(context, capturedUri)
-                    }
-                    val ch = apiClient.initiateChallenge(targetDisputeId, "dispute").getOrThrow()
-                    val hkdf = vault.prepareHkdfOwnership()
-                    val sub = apiClient.submitChallenge(
-                        proofId = targetDisputeId,
-                        challengeId = ch.challengeId,
-                        input = SubmitChallengeRequest(
-                            imageDataUrl = liveImg.jpegDataUrl,
-                            pHashHex = liveImg.pHashHex,
-                            liveness = LivenessSummary(
-                                score = 96.0,
-                                method = "Android Live Challenge (${ch.nonceCode})",
-                                screenCheckPassed = true,
-                            ),
-                            visualDescriptor = liveImg.visualDescriptor,
-                            ownerLabel = vault.sellerHandle,
-                            ownerSecretHash = hkdf.ownerSecretHash,
-                            secretSalt = hkdf.secretSalt,
-                        ),
-                    ).getOrThrow()
-
-                    vault.upsertProof(
-                        SavedProofItem(
-                            proofId = sub.challengerProof.proofId,
-                            itemTitle = sub.challengerProof.itemTitle,
-                            ownerLabel = sub.challengerProof.ownerLabel,
-                            ownerSecret = hkdf.ownerSecret,
-                            proofUrl = "${vault.apiBaseUrl}/p/${sub.challengerProof.proofId}",
-                            pHashHex = sub.challengerProof.pHashHex,
-                            status = sub.challengerProof.status,
-                            capturedAt = sub.challengerProof.capturedAt,
-                            secretSalt = hkdf.secretSalt,
-                        )
-                    )
+                VerificationRunner.submitLiveChallenge(
+                    context = context,
+                    capturedUri = capturedUri,
+                    targetProofId = targetDisputeId,
+                    apiClient = apiClient,
+                    vault = vault,
+                ).onSuccess { sub ->
                     challengeFeedback = "Proof flagged Disputed! Your live counter-proof (${sub.challengerProof.proofId}) is active."
                     prepared?.let { runCheck(it, claimedSeller) }
-                } catch (e: Exception) {
+                }.onFailure { e ->
                     checkError = e.message ?: "Live Challenge failed."
-                } finally {
-                    checking = false
                 }
+                checking = false
             }
             return@rememberLauncherForActivityResult
         }
@@ -543,85 +482,19 @@ private fun ShareSheetOverlay(
                             modifier = Modifier.fillMaxWidth(),
                         )
 
-                        if (checking) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 10.dp),
-                                horizontalArrangement = Arrangement.Center,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    color = SahfeeEmerald,
-                                    strokeWidth = 2.dp,
-                                )
-                                Spacer(Modifier.width(10.dp))
-                                Text("Checking photo…", color = SahfeeMuted, fontSize = 13.sp)
-                            }
-                        }
-
-                        if (checkError != null) {
-                            if (offlineVerifiedValid == true) {
-                                VerdictCard(
-                                    tone = SahfeeEmerald,
-                                    title = "Verified Offline",
-                                    body = "This photo carries a valid Sahfee verification record even without an internet connection.",
-                                )
-                            } else {
-                                Text(checkError!!, color = SahfeeRed, fontSize = 12.sp)
-                            }
-                        }
-
-                        verifyResult?.let { result ->
-                            val tone = when (result.verdict) {
-                                "authentic" -> SahfeeEmerald
-                                "in_transit" -> SahfeeSky
-                                "unverified", "disputed" -> SahfeeAmber
-                                else -> SahfeeRed
-                            }
-                            val agentNote = result.match?.authorizedAgentMatch?.let { ag ->
-                                "\nAuthorized Agent: ${ag.agentLabel} (for Owner ${ag.ownerLabel})"
-                            }.orEmpty()
-                            val extra = result.match?.let { m ->
-                                "\nOwner: ${m.proof.ownerLabel} · Match: ${m.similarityPercent}%"
-                            }.orEmpty()
-                            VerdictCard(
-                                tone = tone,
-                                title = result.headline,
-                                body = result.summary + agentNote + extra,
-                            )
-
-                            if (result.match != null && result.verdict != "reported_stolen") {
-                                OutlinedButton(
-                                    onClick = {
-                                        challengeTargetProofId = result.match.proof.proofId
-                                        val uri = ImageHelper.createCameraCaptureUri(context)
-                                        anchorCaptureUri = uri
-                                        cameraLauncher.launch(uri)
-                                    },
-                                    modifier = Modifier.fillMaxWidth(),
-                                    shape = RoundedCornerShape(12.dp),
-                                ) {
-                                    Icon(Icons.Rounded.Warning, contentDescription = null, tint = SahfeeAmber, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(
-                                        "I Physically Have This Item — Live Challenge",
-                                        color = SahfeeAmber,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Bold,
-                                    )
-                                }
-                            }
-                        }
-
-                        if (challengeFeedback != null) {
-                            VerdictCard(
-                                tone = SahfeeEmerald,
-                                title = "Live Challenge Submitted",
-                                body = challengeFeedback!!,
-                            )
-                        }
+                        VerificationOutcomeSection(
+                            checking = checking,
+                            offlineVerifiedValid = offlineVerifiedValid,
+                            verifyResult = verifyResult,
+                            checkError = checkError,
+                            challengeFeedback = challengeFeedback,
+                            onStartLiveChallenge = { proofId ->
+                                challengeTargetProofId = proofId
+                                val uri = ImageHelper.createCameraCaptureUri(context)
+                                anchorCaptureUri = uri
+                                cameraLauncher.launch(uri)
+                            },
+                        )
 
                         Button(
                             onClick = { scope.launch { runCheck(img, claimedSeller) } },
@@ -846,62 +719,5 @@ private fun ShareSheetOverlay(
                 Spacer(Modifier.height(4.dp))
             }
         }
-    }
-}
-
-@Composable
-private fun ModePill(
-    label: String,
-    selected: Boolean,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit,
-) {
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(10.dp))
-            .background(if (selected) Color.White else Color.Transparent)
-            .clickable(onClick = onClick)
-            .padding(vertical = 10.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = label,
-            color = if (selected) Color(0xFF050508) else SahfeeMuted,
-            fontWeight = FontWeight.Bold,
-            fontSize = 13.sp,
-        )
-    }
-}
-
-@Composable
-private fun VerdictCard(tone: Color, title: String, body: String) {
-    val icon = when (tone) {
-        SahfeeEmerald -> Icons.Rounded.CheckCircle
-        SahfeeSky -> Icons.Rounded.LocalShipping
-        else -> Icons.Rounded.Warning
-    }
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(tone.copy(alpha = 0.12f))
-            .border(1.dp, tone.copy(alpha = 0.4f), RoundedCornerShape(16.dp))
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                modifier = Modifier
-                    .size(22.dp)
-                    .clip(CircleShape)
-                    .background(tone.copy(alpha = 0.2f)),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(icon, contentDescription = null, tint = tone, modifier = Modifier.size(14.dp))
-            }
-            Spacer(Modifier.width(8.dp))
-            Text(title, color = SahfeeInk, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-        }
-        Text(body, color = SahfeeInk.copy(alpha = 0.9f), fontSize = 12.sp, lineHeight = 18.sp)
     }
 }
