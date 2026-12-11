@@ -8,8 +8,10 @@ import android.net.Uri
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
@@ -25,6 +27,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -76,6 +79,7 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import tech.sahfee.android.BuildConfig
 import tech.sahfee.android.crypto.VaultCrypto
 import tech.sahfee.android.data.AuthorizeAgentRequest
 import tech.sahfee.android.data.BatchAnchorInput
@@ -116,7 +120,8 @@ private fun parseSessionIntent(intent: Intent?): IncomingDesktopSession? {
     if (data.scheme != "sahfee" || data.host != "session") return null
     val sessionId = data.getQueryParameter("id")?.trim()?.takeIf { it.isNotBlank() } ?: return null
     val apiParam = data.getQueryParameter("api")?.trim()?.takeIf {
-        it.startsWith("https://") || it.startsWith("http://10.") || it.startsWith("http://192.168.") || it.startsWith("http://localhost")
+        it.startsWith("https://") ||
+            (BuildConfig.DEBUG && (it.startsWith("http://10.") || it.startsWith("http://192.168.") || it.startsWith("http://localhost")))
     }
     return IncomingDesktopSession(sessionId = sessionId, apiOverride = apiParam)
 }
@@ -136,6 +141,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+        )
         val vault = ProofVaultStore(applicationContext)
         incomingSessionState.value = parseSessionIntent(intent)
 
@@ -496,6 +505,7 @@ private fun SahfeeHomeScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(SahfeeBg)
+                    .statusBarsPadding()
                     .padding(horizontal = 20.dp, vertical = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -1381,6 +1391,12 @@ private fun SahfeeHomeScreen(
                         Spacer(Modifier.width(6.dp))
                         Text("Permanently Delete All My Data", color = SahfeeRed, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     }
+
+                    Text(
+                        text = "Sahfee Android v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})",
+                        color = SahfeeMuted,
+                        fontSize = 11.sp,
+                    )
                 }
             },
             confirmButton = {

@@ -14,3 +14,18 @@
 -keepclasseswithmembers class tech.sahfee.android.data.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
+
+# Keep Kotlinx Serialization models used for zero-knowledge encrypted vault sync/restore
+-keep,includedescriptorclasses class tech.sahfee.android.crypto.**$$serializer { *; }
+-keepclassmembers class tech.sahfee.android.crypto.** {
+    *** Companion;
+}
+-keepclasseswithmembers class tech.sahfee.android.crypto.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+
+# Compile-time-only ErrorProne annotations referenced by Tink (via androidx.security:security-crypto)
+-dontwarn com.google.errorprone.annotations.CanIgnoreReturnValue
+-dontwarn com.google.errorprone.annotations.CheckReturnValue
+-dontwarn com.google.errorprone.annotations.Immutable
+-dontwarn com.google.errorprone.annotations.RestrictedApi

@@ -47,13 +47,34 @@ When installed, Sahfee registers two native Android Share Sheet targets:
 
 ### Option 1: Android Studio (Recommended)
 
-1. Open the `sahfee-android` folder in **Android Studio** (Ladybug or newer with JDK 17 & Android SDK 35).
+1. Open the `sahfee-android` folder in **Android Studio** (Meerkat or newer with JDK 17 & Android SDK 36).
 2. Let Gradle sync.
 3. Click **Run** to install on an Android Emulator or physical Android device (API 26+).
 
 ### Option 2: GitHub Actions (Zero Local Android SDK Needed)
 
-Push this repository to GitHub — the included [android-ci.yml](.github/workflows/android-ci.yml) workflow automatically runs `gradle testDebugUnitTest assembleDebug` and uploads `app-debug.apk` as a downloadable build artifact you can sideload directly onto any Android phone.
+Push this repository to GitHub — the included [android-ci.yml](.github/workflows/android-ci.yml) workflow automatically runs `./gradlew testDebugUnitTest assembleDebug bundleRelease` and uploads both `app-debug.apk` and `app-release.aab` as downloadable build artifacts.
+
+### Versioning & Google Play Release Builds
+
+Version metadata is controlled from a single source of truth in [version.properties](version.properties):
+
+```properties
+VERSION_MAJOR=0
+VERSION_MINOR=1
+VERSION_PATCH=0
+VERSION_BUILD=0
+```
+
+- `versionName` = `MAJOR.MINOR.PATCH` (`0.x.y` for Internal/Closed Testing; `1.0.0` for Public Play Store launch).
+- `versionCode` = `MAJOR * 1_000_000 + MINOR * 10_000 + PATCH * 100 + BUILD` (strictly increasing across all Google Play tracks; increment `VERSION_BUILD` if re-uploading a rejected build and reset to `0` on the next SemVer bump).
+- To sign a Play Store `.aab` locally, copy [keystore.properties.example](keystore.properties.example) to `keystore.properties` (gitignored) — or set `SAHFEE_KEYSTORE_PATH`, `SAHFEE_KEYSTORE_PASSWORD`, `SAHFEE_KEY_ALIAS`, and `SAHFEE_KEY_PASSWORD` in CI — then run:
+
+```bash
+./gradlew testDebugUnitTest bundleRelease
+```
+
+The signed bundle is written to `app/build/outputs/bundle/release/app-release.aab`.
 
 ### Testing Against a Local Sahfee Server
 

@@ -1,8 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.Sahfee" parent="android:Theme.Material.NoActionBar">
-        <item name="android:statusBarColor">#050508</item>
-        <item name="android:navigationBarColor">#050508</item>
         <item name="android:windowBackground">#050508</item>
     </style>
 
@@ -14,7 +12,5 @@
         <item name="android:windowNoTitle">true</item>
         <item name="android:backgroundDimEnabled">true</item>
         <item name="android:backgroundDimAmount">0.55</item>
-        <item name="android:statusBarColor">@android:color/transparent</item>
-        <item name="android:navigationBarColor">@android:color/transparent</item>
     </style>
 </resources>
